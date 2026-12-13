@@ -1,6 +1,6 @@
 # Mysterium Node Toolkit
 
-![Version](https://img.shields.io/badge/version-1.4.87-brightgreen) ![License](https://img.shields.io/badge/license-AGPL--3.0-blue) ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey) ![Python](https://img.shields.io/badge/python-3.8%2B-blue)
+![Version](https://img.shields.io/badge/version-1.4.88-brightgreen) ![License](https://img.shields.io/badge/license-AGPL--3.0-blue) ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey) ![Python](https://img.shields.io/badge/python-3.8%2B-blue)
 
 A monitoring and management dashboard for [Mysterium Network](https://mysterium.network) VPN node operators. It runs on your own machine: no account, no cloud backend, no telemetry. Your session history, earnings and consumer data live in local SQLite files. A handful of public APIs are contacted for prices, node quality and update checks — every one of them is listed under [Privacy](#privacy).
 
@@ -46,15 +46,19 @@ cd mysterium-toolkit
 sudo ./setup.sh
 ```
 
+![Setup asks only when there is no node](docs/images/setup-step0.png)
+
 Setup checks the node first, then installs what is missing and asks two things: how you log in to the dashboard, and whether to use HTTPS (it suggests the answer). Everything else is done for you — firewall rules, the service that starts the toolkit at boot, the hourly auto-update, and the permissions the dashboard needs. It ends with the toolkit running and the addresses to open.
 
 > Clone to a fixed directory name, without a version number in it. The service points at this path — rename the directory and run `sudo ./setup.sh` again.
 
-**Installing a node with setup.** Setup installs the official Mysterium package and changes nothing about how the node works. If apt wants to install a kernel or boot loader to satisfy the node's dependencies, setup shows the list and asks first; when your running kernel already has WireGuard it offers the Docker install instead. The package asks you to accept Mysterium's terms. After that, setup pauses while you finish the node's onboarding in NodeUI (`http://<this machine>:4449`): set the node password, claim the node on mystnodes.com with your MMN API key, and set your payout wallet. Then it asks for that node password and checks that the node is registered.
+**Installing a node with setup.** Setup installs the official Mysterium package and changes nothing about how the node works. The toolkit never installs a kernel, a boot loader or a kernel module. On a system whose running kernel is not the distribution's own (Parrot, a custom kernel), the node's `wireguard` dependency makes apt ask for one; setup then stops, shows what apt wanted and offers the Docker install of the node, which needs no kernel package. The package asks you to accept Mysterium's terms. After that, setup pauses while you finish the node's onboarding in NodeUI (`http://<this machine>:4449`): set the node password, claim the node on mystnodes.com with your MMN API key, and set your payout wallet. Then it asks for that node password and checks that the node is registered.
 
 **Three secrets, three names.** The *NodeUI password* is the node's own login; the toolkit uses it to read the node. The *MMN API key* comes from mystnodes.com and is entered in NodeUI only — the toolkit never needs it. The *toolkit API key* is your login for this dashboard, and what a fleet master uses to read this machine. Setup shows it once; it is also in `config/setup.json` (`dashboard_api_key`).
 
 When setup is done:
+
+![The end of setup](docs/images/setup-done.png)
 
 ```
 Dashboard: http://localhost:5000          (this machine)

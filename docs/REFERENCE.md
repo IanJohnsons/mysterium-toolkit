@@ -32,7 +32,9 @@ There are no install types (v1.4.87). Setup looks at the node first and goes on 
 | A node is installed but stopped or restarting | Says so and offers to start it. It never installs a second node next to it. |
 | No node | Asks: **1** install a node here now, **2** no node here — use this toolkit only to watch other nodes, **3** stop. |
 
-**Choice 1** runs the node installer (`scripts/node_installer.py`, also available on its own and through `./start.sh` → N). It installs the official package and keeps the node as Mysterium ships it. apt's plan is simulated first: when it would install a kernel, a boot loader or a DKMS module, or remove anything, the list is shown and you are asked; Enter means no. When your running kernel already has WireGuard and apt wants a kernel only for the `wireguard` package, the Docker install is offered instead. The package asks you to accept Mysterium's terms itself. Setup then shows NodeUI's address and waits while you finish the onboarding, asks for the NodeUI password and checks that the identity is registered.
+**Choice 1** runs the node installer (`scripts/node_installer.py`, also available on its own and through `./start.sh` → N). It installs the official package and keeps the node as Mysterium ships it. apt's plan is simulated first. **The toolkit never installs a kernel, a boot loader or a kernel module (DKMS):** when apt's plan contains one, the install stops before anything changes, shows the packages and offers the Docker install of the node instead. This happens on systems whose running kernel is not the distribution's own (Parrot, a custom kernel): the node's `wireguard` dependency needs `wireguard-modules`, which on Debian only the kernel meta packages provide, and apt picks one — on Debian 13 the real-time kernel. The official install script runs the same `apt install wireguard myst`, so its path is checked the same way first. A plan that removes packages is shown and needs a yes; Enter means no. The dashboard's node update checks the same and refuses a version that would need a kernel package. The package asks you to accept Mysterium's terms itself. Setup then shows NodeUI's address and waits while you finish the onboarding, asks for the NodeUI password and checks that the identity is registered.
+
+![Step 0 when no node is found](images/setup-step0.png)
 
 **Choice 2** installs the toolkit without the node steps — no UDP range in the firewall, no system settings for a node. `local_node: false` in `config/setup.json` makes the dashboard open in the fleet view, empty until you add nodes with ⊕ Add Node, and it stays there when the last node is removed.
 
@@ -52,11 +54,17 @@ There are no install types (v1.4.87). Setup looks at the node first and goes on 
 10. Optional fail2ban, TLS and Tailscale.
 11. Hands the whole install to your user, starts the service, checks that it stays up, and prints the address it serves on (scheme, port, LAN and Tailscale address).
 
+![The end of setup](images/setup-done.png)
+
+![The dashboard after a new install](images/dashboard.png)
+
 System tools it installs when missing: `vnstat`, `ethtool`, `curl`, `iputils-ping`,
 `sqlite3`, `miniupnpc`, `irqbalance`, `conntrack`, and `lm-sensors` on hardware that
 reports temperatures.
 
 ### Three secrets
+
+![The setup wizard names each secret](images/setup-wizard.png)
 
 | Name | Where it comes from | Used for |
 |---|---|---|

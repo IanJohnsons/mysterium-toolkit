@@ -128,6 +128,17 @@ fi
 
 # ── Install ───────────────────────────────────────────────────────────────────
 STAGE="install"
+# v1.4.88: the toolkit never installs a kernel, a boot loader or a kernel module.
+# Ask apt first what this version would pull in; the dependency repair below
+# would otherwise install whatever apt picks — on a system whose kernel is not
+# the distribution's own, a kernel package for the node's wireguard dependency.
+KERNEL_PKGS="$(apt-get -s --no-install-recommends install "$DEB_FILE" 2>/dev/null \
+  | awk '/^Inst /{print $2}' \
+  | grep -E '^(linux-image|linux-headers|linux-modules|linux-kbuild|grub|shim-signed|systemd-boot)|-dkms$' \
+  | tr '\n' ' ')"
+if [ -n "$KERNEL_PKGS" ]; then
+  fail "this node version would need kernel or boot packages (${KERNEL_PKGS% }) — the toolkit never installs those; nothing was changed"
+fi
 INSTALL_OUT="$(dpkg -i "$DEB_FILE" 2>&1)"
 DPKG_RC=$?
 if [ $DPKG_RC -ne 0 ]; then

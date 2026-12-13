@@ -180,11 +180,45 @@ def _risky_changes(inst, remv):
     return risky, list(remv)
 
 
-# Set by apt_install_deb when the only system change apt wanted was a kernel,
-# pulled in by the `wireguard` package although the running kernel already
-# has WireGuard (v1.4.87). main() then offers the Docker install, which needs
-# no kernel package.
-_KERNEL_ONLY_FOR_WIREGUARD = False
+# The toolkit never installs a kernel, a boot loader or a kernel-module (DKMS)
+# package (v1.4.88). On a system whose running kernel did not come from the
+# distribution's own kernel packages (Parrot, a custom kernel), the node's
+# `wireguard` dependency makes apt pick one — on Debian 13 the real-time kernel,
+# after which the machine no longer started its desktop. Set when an install
+# stops for that reason; main() then offers the Docker install, which needs no
+# kernel package.
+_NEEDS_KERNEL_PACKAGES = False
+
+
+def _explain_kernel_stop(risky):
+    """The message for an install that would need a kernel or boot package."""
+    global _NEEDS_KERNEL_PACKAGES
+    _NEEDS_KERNEL_PACKAGES = True
+    print()
+    c(YELLOW, '⚠', "To install the node, apt would also install:")
+    for p in risky:
+        print(f"    {p}")
+    print()
+    c(CYAN, '·', "The toolkit never installs a kernel, a boot loader or a kernel module:")
+    c(CYAN, '·', "a new kernel can change what your machine starts into.")
+    c(CYAN, '·', f"Your running kernel: {os.uname().release}"
+                 + (" (it already has WireGuard)" if kernel_has_wireguard() else ""))
+    c(CYAN, '·', "apt asks for it because the node's 'wireguard' package wants a kernel")
+    c(CYAN, '·', "package from this distribution, and the running kernel is not one.")
+    c(YELLOW, '⚠', "Nothing was installed.")
+
+
+def _kernel_packages_needed_for(packages):
+    """Kernel, boot or DKMS packages apt would add to install `packages` (a dry
+    run after refreshing the package lists). [] when there are none or apt
+    cannot tell."""
+    run(sudo(f"apt-get {_APT_LOCK} update -qq"), timeout=None)
+    rc, sim = run(f"apt-get -s --no-install-recommends install {packages}",
+                  timeout=None, capture=True)
+    if rc != 0:
+        return []
+    inst, _ = _apt_plan(sim)
+    return [p for p in inst if p.startswith(_RISKY_PREFIXES) or p.endswith('-dkms')]
 
 
 def kernel_has_wireguard():
@@ -206,9 +240,9 @@ def apt_install_deb(deb_path):
     """Install a local .deb with apt, after showing what else apt would change.
 
     Replaces `dpkg -i` + `apt-get install -f -y`. apt resolves the dependencies
-    in one step; a simulation runs first, and a plan that installs a kernel, a
-    boot loader or a DKMS module, or removes anything, is shown and needs an
-    explicit yes. No time limit: a slow mirror must not leave dpkg running behind
+    in one step; a simulation runs first. A plan that installs a kernel, a
+    boot loader or a DKMS module stops the install (the toolkit never installs
+    one); a plan that removes anything is shown and needs an explicit yes. No time limit: a slow mirror must not leave dpkg running behind
     the installer's back."""
     deb = str(Path(deb_path).resolve())
 
@@ -230,28 +264,18 @@ def apt_install_deb(deb_path):
     others = [p for p in inst if p not in risky]
     if others:
         c(CYAN, '·', f"apt will also install: {', '.join(others)}")
-    if risky or removals:
+    if risky:
+        _explain_kernel_stop(risky)
+        return False
+    if removals:
         print()
-        c(YELLOW, '⚠', "To install the node, apt also wants to change your system:")
-        for p in risky:
-            print(f"    install  {p}")
+        c(YELLOW, '⚠', "To install the node, apt also wants to REMOVE:")
         for p in removals:
-            print(f"    REMOVE   {p}")
+            print(f"    {p}")
         print()
-        c(CYAN, '·', "A new kernel or boot loader can change what your machine boots into.")
-        c(CYAN, '·', f"Your running kernel: {os.uname().release}")
-        kernel_only = (not removals and all(p.startswith(('linux-image', 'linux-modules')) for p in risky))
-        if kernel_only and kernel_has_wireguard():
-            c(CYAN, '·', "Your running kernel already has WireGuard. apt wants a kernel only")
-            c(CYAN, '·', "because the 'wireguard' package asks for one when the running")
-            c(CYAN, '·', "kernel did not come from this distribution's own kernel packages.")
-            c(CYAN, '·', "Answer N to keep your kernel: the Docker install is offered next.")
-        else:
-            c(CYAN, '·', "If unsure, answer N and ask for help — nothing will be changed.")
-        val = ask("Install anyway? [y/N]:", options=['y', 'Y', 'n', 'N', ''], default='n')
+        c(CYAN, '·', "If unsure, answer N and ask for help — nothing will be changed.")
+        val = ask("Remove these and install the node? [y/N]:", options=['y', 'Y', 'n', 'N', ''], default='n')
         if val.lower() != 'y':
-            global _KERNEL_ONLY_FOR_WIREGUARD
-            _KERNEL_ONLY_FOR_WIREGUARD = kernel_only and kernel_has_wireguard()
             c(YELLOW, '⚠', "Node install cancelled — your system was not changed.")
             return False
 
@@ -422,6 +446,11 @@ def install_apt(distro):
         print()
 
     if has_apt_key:
+        # install.sh runs `apt install -y wireguard myst` with no dry run.
+        risky = _kernel_packages_needed_for('wireguard')
+        if risky:
+            _explain_kernel_stop(risky)
+            return False
         c(CYAN, '→', "Using official Mysterium install script...")
         rc, _ = run(
             "curl -sSf https://raw.githubusercontent.com/mysteriumnetwork/node/master/install.sh | bash",
@@ -533,7 +562,8 @@ def _note_updater():
     c(YELLOW, '⚠', "The node's own updater (myst-updater) installs updates only from")
     c(CYAN, '·', "Mysterium's Ubuntu PPA, which this system does not use. It will log a")
     c(CYAN, '·', "failure on each run and the node will not update itself.")
-    c(CYAN, '·', "Update the node from the toolkit dashboard (Node → Update) instead.")
+    c(CYAN, '·', "The toolkit dashboard shows a new node version in the Node Status card,")
+    c(CYAN, '·', "with a button that installs it from GitHub.")
 
 
 def install_docker():
@@ -654,6 +684,11 @@ def install_script():
         c(CYAN, '·', "Kernel headers will be skipped — see the apt install path for why.")
         print()
 
+    # install.sh runs `apt install -y wireguard myst` with no dry run.
+    risky = _kernel_packages_needed_for('wireguard')
+    if risky:
+        _explain_kernel_stop(risky)
+        return False
     print()
     c(CYAN, '→', "Running official install script...")
     print()
@@ -907,9 +942,10 @@ def main(args=None):
     # Run chosen installer
     if method_key == 'apt':
         success = install_apt(distro)
-        if not success and _KERNEL_ONLY_FOR_WIREGUARD:
+        if not success and _NEEDS_KERNEL_PACKAGES:
             print()
-            val = ask("Install the node with Docker instead (no kernel change)? [Y/n]:",
+            c(CYAN, '·', "The Docker install runs the official node image and needs no kernel package.")
+            val = ask("Install the node with Docker instead? [Y/n]:",
                       options=['y', 'Y', 'n', 'N', ''], default='y')
             if val.lower() != 'n':
                 success = install_docker()
@@ -917,14 +953,22 @@ def main(args=None):
         success = install_docker()
     elif method_key == 'deb':
         success = install_deb_manual()
-        if not success and _KERNEL_ONLY_FOR_WIREGUARD:
+        if not success and _NEEDS_KERNEL_PACKAGES:
             print()
-            val = ask("Install the node with Docker instead (no kernel change)? [Y/n]:",
+            c(CYAN, '·', "The Docker install runs the official node image and needs no kernel package.")
+            val = ask("Install the node with Docker instead? [Y/n]:",
                       options=['y', 'Y', 'n', 'N', ''], default='y')
             if val.lower() != 'n':
                 success = install_docker()
     elif method_key == 'script':
         success = install_script()
+        if not success and _NEEDS_KERNEL_PACKAGES:
+            print()
+            c(CYAN, '·', "The Docker install runs the official node image and needs no kernel package.")
+            val = ask("Install the node with Docker instead? [Y/n]:",
+                      options=['y', 'Y', 'n', 'N', ''], default='y')
+            if val.lower() != 'n':
+                success = install_docker()
     elif method_key == 'arch':
         success = install_arch()
     elif method_key == 'alpine':

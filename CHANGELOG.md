@@ -4,6 +4,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 Releases before v1.4.0 are in [CHANGELOG-archive.md](CHANGELOG-archive.md).
 
+## v1.4.88
+
+- fix: **the toolkit never installs a kernel.** The node's `wireguard` dependency asks for `wireguard-modules`, which on Debian only the kernel packages provide. On a system whose running kernel is not the distribution's own — Parrot, a custom kernel — apt picked one itself, on Debian 13 the real-time kernel, after which the machine no longer started its desktop. The installer asked first, but a yes was enough. It now stops before anything changes, shows what apt wanted and offers the Docker install of the node, which needs no kernel package. The official install script runs the same `apt install wireguard myst`, so its path is checked the same way first. The dashboard's node update refuses a version that would need a kernel package, before it touches anything.
+- fix: the installer's note about the node's own updater pointed at a "Node → Update" that does not exist; it now names the update button in the Node Status card.
+- docs: README, REFERENCE and the dashboard Help say that the toolkit never installs a kernel, and show the install with screenshots.
+
 ## v1.4.87
 
 - new: **setup checks the node first and asks nothing else about roles.** The install-type menu (full, fleet master, lightweight) is gone, and so are the remote-node mode and the second node menu. A running node: setup carries on. A node that is installed but stopped: setup says so and offers to start it, instead of offering to install a second one. No node: install one now, or set this toolkit up to only watch other nodes. That second choice opens the dashboard in the fleet view, empty until the first ⊕ Add Node, and it stays there when the last node is removed.
