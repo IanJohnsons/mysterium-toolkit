@@ -262,6 +262,11 @@ FAIL2BAN_MANAGED: bool = bool(setup_config.get('fail2ban_managed', True))
 # no reverse proxy are required — the fleet master pins the certificate instead
 # of validating it against a certificate authority.
 HTTPS_ENABLED: bool = bool(setup_config.get('https_enabled', False))
+
+# v1.4.87: a toolkit installed with "no node on this machine" (setup.sh, choice 2)
+# only watches other nodes. It starts in the fleet view, empty until the first
+# node is added, and stays there when the last one is removed.
+NO_LOCAL_NODE: bool = setup_config.get('local_node') is False
 TLS_CERT: str = setup_config.get('tls_cert', 'config/tls/cert.pem')
 TLS_KEY: str = setup_config.get('tls_key', 'config/tls/key.pem')
 
@@ -368,15 +373,6 @@ def _node_self_updater_state():
     except Exception:
         pass
     return state
-
-
-def _node_self_updating():
-    """Backwards-compatible boolean: the node will update itself unattended.
-
-    A fleet master on v1.4.7 can be proxying a node still on v1.4.6, so the boolean
-    stays in the payload alongside the richer state.
-    """
-    return _node_self_updater_state()['state'] == 'on'
 
 
 # Same two hosts and the same base path that the node's own updater accepts —
@@ -930,6 +926,10 @@ def reload_node_registry():
         if '_per_node_metrics' in globals():
             _fleet_forget_removed()
         return True
+    if NO_LOCAL_NODE:
+        # Fleet view without nodes yet: the Add Node button lives there.
+        _node_registry = []
+        MULTI_NODE_MODE = True
     return False
 
 
@@ -4140,20 +4140,6 @@ class EarningsDB:
         return None
 
     @classmethod
-    def get_oldest(cls):
-        """Return oldest identity snapshot or None."""
-        cls.init()
-        try:
-            conn = cls._conn()
-            row = conn.execute(
-                "SELECT * FROM earnings_snapshots WHERE source='identity' ORDER BY time ASC LIMIT 1"
-            ).fetchone()
-            conn.close()
-            return dict(row) if row else None
-        except Exception:
-            return None
-
-    @classmethod
     def get_all_for_chart(cls, days_back=None):
         """Return all snapshots for chart aggregation, newest first."""
         cls.init()
@@ -4174,20 +4160,6 @@ class EarningsDB:
         except Exception as e:
             logger.warning(f"EarningsDB get_all_for_chart failed: {e}")
             return []
-
-    @classmethod
-    def get_last_time(cls):
-        """Return ISO time of most recent snapshot, or None."""
-        cls.init()
-        try:
-            conn = cls._conn()
-            row = conn.execute(
-                "SELECT time FROM earnings_snapshots ORDER BY time DESC LIMIT 1"
-            ).fetchone()
-            conn.close()
-            return row['time'] if row else None
-        except Exception:
-            return None
 
 
 _earnings_db_migrated = False  # one-time JSON migration flag
@@ -5067,7 +5039,21 @@ class MetricsCollector:
         }
 
     # VPN interface name patterns (myst0..myst14+, wg0..wgN, tun0..tunN)
-    VPN_IFACE_PREFIXES = ('myst', 'wg', 'tun')
+    # v1.4.87: the node names every tunnel it creates myst<N>
+    # (services/wireguard/resources/iface.go). 'wg' and 'tun' also matched the
+    # operator's own VPN (wg0, tun0) and counted it as consumer traffic.
+    VPN_IFACE_PREFIXES = ('myst',)
+
+    # v1.4.87: services whose sessions each get their own myst tunnel — one per
+    # session, removed when the session ends (wireguard service, ProvideConfig).
+    # quic_scraping runs over a QUIC stream and creates no interface, so a live
+    # quic_scraping session without a tunnel is normal, not an orphan.
+    TUNNEL_SERVICE_TYPES = frozenset({'wireguard', 'dvpn', 'scraping', 'data_transfer', 'monitoring'})
+
+    # Active tunnel count from the latest get_live_connections() run, so every
+    # figure uses one definition of a live tunnel (recent handshake, or traffic
+    # in the last five minutes) instead of "ever carried a byte".
+    _live_tunnels = {'active': None, 'at': 0.0}
 
     @staticmethod
     def get_bandwidth():
@@ -5249,8 +5235,13 @@ class MetricsCollector:
 
     @staticmethod
     def _count_vpn_tunnels():
-        """Count active VPN tunnel interfaces — ground truth for connected clients.
-        psutil is authoritative: if a myst* interface exists with traffic, a client IS connected."""
+        """Live myst tunnels on this machine. A tunnel is one session, not one
+        consumer: one consumer can hold several, and quic_scraping sessions hold
+        none. Taken from the latest live-connections run when it is recent;
+        otherwise every myst interface that carried traffic."""
+        lt = MetricsCollector._live_tunnels
+        if lt.get('active') is not None and time.time() - lt.get('at', 0) < 120:
+            return int(lt['active'])
         try:
             per_nic = psutil.net_io_counters(pernic=True)
             active = 0
@@ -5832,6 +5823,25 @@ class MetricsCollector:
             active_items = [s for s in sessions if s.get('is_active')]
             active_unique_consumers = len({s['consumer_id'] for s in sessions if s.get('is_active') and s.get('consumer_id')})
 
+            # v1.4.87: tunnels, sessions and consumers are three different counts.
+            # Every session of a tunnel service has its own myst tunnel; a
+            # quic_scraping session has none; monitoring probes have a tunnel but
+            # are left out of the session list. Compare like with like.
+            _tun_types = MetricsCollector.TUNNEL_SERVICE_TYPES
+            active_by_service = {}
+            for _s in active_items:
+                _st = (_s.get('service_type') or 'unknown').lower()
+                active_by_service[_st] = active_by_service.get(_st, 0) + 1
+            active_tunnel_sessions = sum(n for st, n in active_by_service.items() if st in _tun_types)
+            active_no_tunnel_sessions = sum(n for st, n in active_by_service.items() if st not in _tun_types)
+            monitoring_tunnels = 0
+            if _live is not None:
+                monitoring_tunnels = sum(
+                    1 for _ls in _live.values()
+                    if (_ls.get('direction') or 'Provided') == 'Provided'
+                    and (_ls.get('service_type') or '').lower() == 'monitoring')
+            consumer_tunnels = max(vpn_tunnel_count - monitoring_tunnels, 0)
+
             return {
                 'items': sessions,
                 'active_items': active_items,
@@ -5861,7 +5871,13 @@ class MetricsCollector:
                 # Honest bridge: live tunnels the node reports NO active session for.
                 # The UI uses this to say "N live tunnels, see Tunnels tab" instead of
                 # showing an empty list (or a fabricated consumer) while traffic flows.
-                'tunnels_without_session': max(vpn_tunnel_count - active_count, 0),
+                'tunnels_without_session': max(consumer_tunnels - active_tunnel_sessions, 0),
+                # v1.4.87: the parts the counts above are made of.
+                'consumer_tunnels':          consumer_tunnels,
+                'monitoring_tunnels':        monitoring_tunnels,
+                'active_by_service':         active_by_service,
+                'active_tunnel_sessions':    active_tunnel_sessions,
+                'active_no_tunnel_sessions': active_no_tunnel_sessions,
                 # The other direction, which nothing reported until v1.4.27:
                 # sessions the node calls active while no tunnel carries them.
                 # TequilAPI keeps a provider session until it is cleanly closed,
@@ -5877,7 +5893,9 @@ class MetricsCollector:
                 # process, which is handled above. Counting them is safe where
                 # deleting them was not, and it lets the UI say the two numbers
                 # disagree instead of presenting the larger one as fact.
-                'sessions_without_tunnel': max(active_count - vpn_tunnel_count, 0),
+                # v1.4.87: only sessions that should have a tunnel are compared
+                # with the tunnels; a quic_scraping session never has one.
+                'sessions_without_tunnel': max(active_tunnel_sessions - consumer_tunnels, 0),
                 # v1.4.38: the cutoff behind the orphaned-row filter above, and
                 # where it came from. 'fallback_7d' means the node's own start
                 # time could not be determined and orphans up to a week old are
@@ -5907,39 +5925,32 @@ class MetricsCollector:
                 'service_breakdown': [], 'country_breakdown': [], 'lifetime_totals': {'sessions': 0, 'earnings_myst': 0, 'data_gb': 0}}
 
     @staticmethod
-    def get_clients():
-        """Get connected client count — uses VPN tunnel count as ground truth.
-        TequilAPI connection_count is unreliable (often 0), so we use psutil.
-        Docker fallback: when psutil sees no VPN interfaces (node runs in Docker),
-        fall back to active sessions count from cache as best-effort estimate."""
+    def get_clients(sessions=None):
+        """Connected clients = distinct consumer wallets with an active session.
+
+        Until v1.4.87 this was the number of tunnels, which is the number of
+        sessions of the tunnel services: a consumer with two sessions counted
+        twice and a quic_scraping session (no tunnel) not at all. It also read
+        the session figures through `'data_cache' in dir()`, which is always
+        False inside a function, so they were always 0.
+
+        `sessions` is the get_sessions() result of the same collection cycle.
+        When the node lists no active session while consumer tunnels carry
+        traffic, the tunnels are the only sign of the consumers: they are used
+        as the count then, and `from_tunnels` says so."""
         try:
+            sessions = sessions if isinstance(sessions, dict) else {}
             svc_connections = 0
-
-            # API-reported connection count (often 0, unreliable)
             for svc in TequilaCache.get_all_services():
-                cc = int(svc.get('connection_count', svc.get('connections_count', 0)))
-                svc_connections += cc
+                svc_connections += int(svc.get('connection_count', svc.get('connections_count', 0)) or 0)
 
-            # Ground truth: VPN tunnel count from psutil
             vpn_tunnels = MetricsCollector._count_vpn_tunnels()
+            active_sessions = int(sessions.get('active', 0) or 0)
+            unique_consumers = int(sessions.get('active_unique_consumers', 0) or 0)
+            consumer_tunnels = int(sessions.get('consumer_tunnels', vpn_tunnels) or 0)
 
-            # active_sessions: read from cached medium-cycle data if available
-            # This is the number of sessions with is_active=True (may be > vpn_tunnels
-            # because each physical client can have multiple service sessions).
-            cached_sessions = data_cache.get('sessions', {}) if 'data_cache' in dir() else {}
-            active_sessions = cached_sessions.get('active', 0)
-
-            # unique_consumers: distinct consumer IDs from active sessions
-            unique_consumers = cached_sessions.get('unique_consumers', 0)
-
-            if vpn_tunnels > 0:
-                # psutil can see VPN interfaces — authoritative path (bare metal / LXC)
-                connected = max(svc_connections, vpn_tunnels)
-            else:
-                # psutil sees no VPN interfaces — node likely runs in Docker.
-                # Use active_sessions from TequilAPI sessions cache as fallback.
-                # This is less precise (sessions lag behind reality) but better than 0.
-                connected = max(svc_connections, active_sessions)
+            from_tunnels = unique_consumers == 0 and consumer_tunnels > 0
+            connected = consumer_tunnels if from_tunnels else unique_consumers
 
             global peak_clients
             if connected > peak_clients:
@@ -5948,6 +5959,7 @@ class MetricsCollector:
             return {
                 'connected': connected,
                 'peak': peak_clients,
+                'from_tunnels': from_tunnels,
                 'vpn_tunnels': vpn_tunnels,
                 'api_connections': svc_connections,
                 'active_sessions': active_sessions,
@@ -7187,8 +7199,6 @@ class MetricsCollector:
             logger.warning(f"Error reading backend.log: {e}")
             return []
 
-        return []
-
     # Per-interface traffic history for speed calculation
     _prev_iface_stats = {}   # {iface_name: {'rx': bytes, 'tx': bytes, 'time': timestamp}}
     _wg_handshake_ages = {}  # {iface_name: seconds since the latest handshake} (v1.4.75)
@@ -7384,6 +7394,7 @@ class MetricsCollector:
         live.sort(key=lambda p: (not p['has_speed'], not p['is_active'], -p['total_mb']))
         active_count = sum(1 for p in live if p['is_active'])
         with_speed = sum(1 for p in live if p['has_speed'])
+        MetricsCollector._live_tunnels = {'active': active_count, 'at': time.time()}
 
         return {
             'peers': live,
@@ -7430,11 +7441,12 @@ class MetricsCollector:
 
                 headers = MetricsCollector.get_tequilapi_headers()
                 TequilaCache.refresh(headers)  # 2 HTTP calls per node: /services, /sessions
+                _sessions_now = MetricsCollector.get_sessions()
                 _tier_medium_cache = {
                     'bandwidth': MetricsCollector.get_bandwidth(),
                     'services': MetricsCollector.get_services(),
-                    'sessions': MetricsCollector.get_sessions(),
-                    'clients': MetricsCollector.get_clients(),
+                    'sessions': _sessions_now,
+                    'clients': MetricsCollector.get_clients(_sessions_now),
                     'firewall': MetricsCollector._get_firewall_cached(),
                 }
                 _tier_medium_last = now
@@ -8659,6 +8671,19 @@ def _fleet_nodes_for_ui(nodes):
                                 'monitoring_failed': q.get('monitoring_failed')}
         out.append(slim)
     return out
+
+
+def _empty_fleet_aggregate():
+    """The fleet view of a toolkit that watches nodes but has none yet (v1.4.87)."""
+    return {
+        'fleet_mode': True, 'fleet_nodes': 0, 'fleet_online': 0, 'fleet_offline': 0,
+        'fleet_earnings': {'balance': 0, 'unsettled': 0, 'lifetime': 0,
+                           'session_total': 0, 'lifetime_archived': 0},
+        'fleet_sessions': {'total': 0, 'active': 0, 'unique_consumers': 0, 'archived_total': 0},
+        'fleet_services': {'active': 0, 'total': 0},
+        'nodes': [],
+        'timestamp': datetime.now().isoformat(),
+    }
 
 
 def _build_fleet_aggregate():
@@ -10666,12 +10691,6 @@ def fail2ban_repair():
         return jsonify({'ok': False, 'error': str(e)}), 500
 
 
-@app.route('/api/fail2ban-health', methods=['GET'])
-@require_auth
-def fail2ban_health():
-    return jsonify(_f2b_health()), 200
-
-
 def _f2b_all_jails():
     """Return all jails using fail2ban-client as primary source (works on all distros)."""
     import glob as _glob, os as _os
@@ -10771,50 +10790,6 @@ def _f2b_all_jails():
                     pass
 
     return list(jails.values())
-
-
-def _f2b_get_external_jail_names():
-    """Return all jail names that exist OUTSIDE the toolkit managed block.
-    Used to avoid overwriting jails managed by other tools (ServerGuardian, etc.).
-    """
-    import glob as _glob
-    import re as _re
-    names = set()
-
-    # Read jail.conf and all jail.d/*.conf files
-    config_files = (
-        ['/etc/fail2ban/jail.conf']
-        + sorted(_glob.glob('/etc/fail2ban/jail.d/*.conf'))
-    )
-    for fpath in config_files:
-        if not os.path.exists(fpath):
-            continue
-        try:
-            for line in open(fpath):
-                m = _re.match(r'^\[([^\]]+)\]', line)
-                if m and m.group(1).upper() != 'DEFAULT':
-                    names.add(m.group(1).strip())
-        except Exception:
-            pass
-
-    # Also read jail names outside the toolkit block in jail.local
-    if os.path.exists(TOOLKIT_JAIL_FILE):
-        try:
-            raw = open(TOOLKIT_JAIL_FILE).read()
-            if TOOLKIT_BLOCK_START in raw and TOOLKIT_BLOCK_END in raw:
-                bi = raw.index(TOOLKIT_BLOCK_START)
-                ei = raw.index(TOOLKIT_BLOCK_END) + len(TOOLKIT_BLOCK_END)
-                outside = raw[:bi] + raw[ei:]
-            else:
-                outside = raw
-            for line in outside.splitlines():
-                m = _re.match(r'^\[([^\]]+)\]', line)
-                if m and m.group(1).upper() != 'DEFAULT':
-                    names.add(m.group(1).strip())
-        except Exception:
-            pass
-
-    return names
 
 
 def _f2b_cleanup_legacy_file():
@@ -11351,78 +11326,6 @@ def get_sessions():
     return jsonify(data.get('sessions', {})), 200
 
 
-@app.route('/live-connections', methods=['GET'])
-@require_auth
-def get_live_connections():
-    """Real-time WireGuard peer connections"""
-    with metrics_lock:
-        data = copy.deepcopy(metrics_cache)
-    return jsonify(data.get('live_connections', {})), 200
-
-
-@app.route('/debug/traffic', methods=['GET'])
-@require_auth
-def debug_traffic():
-    """Diagnostic endpoint: compare raw vnstat vs psutil vs what dashboard shows.
-    Use this to verify traffic numbers match actual vnstat output.
-    Access: http://localhost:5000/debug/traffic"""
-    diag = {}
-
-    # 1. Raw vnstat JSON output
-    try:
-        result = subprocess.run(['vnstat', '--json'], capture_output=True, timeout=5, text=True)
-        if result.returncode == 0:
-            diag['vnstat_raw_json'] = json.loads(result.stdout)
-        else:
-            diag['vnstat_raw_json'] = {'error': result.stderr}
-    except Exception as e:
-        diag['vnstat_raw_json'] = {'error': str(e)}
-
-    # 2. Raw vnstat CLI output (human-readable)
-    try:
-        result = subprocess.run(['vnstat', '-m'], capture_output=True, timeout=5, text=True)
-        diag['vnstat_cli_monthly'] = result.stdout if result.returncode == 0 else result.stderr
-    except Exception as e:
-        diag['vnstat_cli_monthly'] = str(e)
-
-    # 3. Our parsed vnstat data
-    diag['vnstat_parsed'] = MetricsCollector._get_vnstat_traffic()
-
-    # 4. Raw psutil per-interface counters
-    per_nic = psutil.net_io_counters(pernic=True)
-    diag['psutil_interfaces'] = {}
-    for name, c in sorted(per_nic.items()):
-        if any(name.startswith(p) for p in ('myst', 'wg', 'tun', 'eno', 'eth', 'enp')):
-            diag['psutil_interfaces'][name] = {
-                'bytes_recv': c.bytes_recv,
-                'bytes_sent': c.bytes_sent,
-                'recv_mb': round(c.bytes_recv / (1024 * 1024), 2),
-                'sent_mb': round(c.bytes_sent / (1024 * 1024), 2),
-                'note': 'recv=packets FROM tunnel (consumer requests), sent=packets TO tunnel (content served)'
-                        if any(name.startswith(p) for p in ('myst', 'wg', 'tun'))
-                        else 'physical NIC',
-            }
-
-    # 5. What the dashboard currently shows
-    with metrics_lock:
-        data = copy.deepcopy(metrics_cache)
-    bw = data.get('bandwidth', {})
-    diag['dashboard_shows'] = {
-        'vpn_today_total_mb': bw.get('vpn_today_total', 0),
-        'vpn_today_in_mb': bw.get('vpn_today_in', 0),
-        'vpn_today_out_mb': bw.get('vpn_today_out', 0),
-        'vpn_month_total_mb': bw.get('vpn_month_total', 0),
-        'vnstat_nic_name': bw.get('vnstat_nic_name', '?'),
-        'vnstat_today_total_mb': bw.get('vnstat_today_total', 0),
-        'vnstat_month_total_mb': bw.get('vnstat_month_total', 0),
-        'vnstat_vpn_month_total_mb': bw.get('vnstat_vpn_month_total', 0),
-        'has_vpn_vnstat': bw.get('has_vpn_vnstat', False),
-        'data_source_note': 'All _mb values are in MiB (÷1024÷1024 from bytes)',
-    }
-
-    return jsonify(diag), 200
-
-
 @app.route('/services', methods=['GET'])
 @require_auth
 def get_services():
@@ -11460,6 +11363,9 @@ def get_all_metrics():
         with _fleet_lock:
             fleet = {k: copy.deepcopy(v) for k, v in _fleet_aggregate.items() if k != 'nodes'}
             fleet['nodes'] = _fleet_nodes_for_ui(_fleet_aggregate.get('nodes') or [])
+        if not fleet.get('fleet_mode') and NO_LOCAL_NODE:
+            fleet = _empty_fleet_aggregate()
+        fleet['local_node'] = not NO_LOCAL_NODE
         # v1.4.85: is this master's own node one of the fleet nodes? A first remote
         # node switches the master into fleet mode, and its own node then vanished
         # from view until the operator added it by hand. None = cannot tell (no
@@ -11562,30 +11468,6 @@ def get_fleet_node(node_id):
     return jsonify(copy.deepcopy(node_data)), 200
 
 
-@app.route('/fleet/nodes', methods=['GET'])
-@require_auth
-def get_fleet_nodes():
-    """List all registered nodes and their current status."""
-    if not MULTI_NODE_MODE:
-        return jsonify({'error': 'Multi-node mode not active'}), 404
-    with _per_node_lock:
-        nodes = [{
-            'id': n.get('node_id'),
-            'label': n.get('label'),
-            'url': n.get('url'),
-            'status': n.get('status', 'unknown'),
-            'uptime': n.get('uptime', '—'),
-            'version': n.get('version', ''),
-            'error': n.get('error'),
-            'earnings_unsettled': n.get('earnings', {}).get('unsettled', 0),
-            'earnings_lifetime': n.get('earnings', {}).get('lifetime', 0),
-            'sessions_active': n.get('sessions', {}).get('active', 0),
-            'sessions_total': n.get('sessions', {}).get('total', 0),
-            'wallet': n.get('earnings', {}).get('wallet_address', ''),
-        } for n in _per_node_metrics.values()]
-    return jsonify({'nodes': nodes, 'total': len(nodes)}), 200
-
-
 @app.route('/fleet/restore', methods=['POST'])
 @require_auth
 def restore_fleet():
@@ -11633,16 +11515,6 @@ def restore_fleet():
                 f"{certs_restored} pinned certificate(s)")
     return jsonify({'success': True, 'nodes': len(_node_registry),
                     'certs_restored': certs_restored, 'certs_missing': certs_missing}), 200
-
-
-@app.route('/fleet/reload', methods=['POST'])
-@require_auth
-def reload_fleet():
-    """Force reload nodes.json without restarting."""
-    if reload_node_registry():
-        _ensure_fleet_collector('fleet reloaded')
-        return jsonify({'success': True, 'nodes': len(_node_registry)}), 200
-    return jsonify({'success': False, 'error': 'No nodes.json found or empty'}), 400
 
 
 @app.route('/fleet/config', methods=['GET'])
@@ -11810,9 +11682,11 @@ def save_fleet_config():
             # restart with an empty nodes.json would.
             global _node_registry, MULTI_NODE_MODE
             _node_registry = []
-            MULTI_NODE_MODE = False
+            # v1.4.87: a toolkit without a node of its own has no single-node
+            # view to go back to; it stays in the (empty) fleet view.
+            MULTI_NODE_MODE = NO_LOCAL_NODE
             _fleet_forget_removed()
-            logger.info("Fleet emptied — back to single-node mode")
+            logger.info("Fleet emptied — " + ("no nodes left" if NO_LOCAL_NODE else "back to single-node mode"))
         return jsonify({'success': True, 'nodes': len(nodes), 'path': str(config_path)}), 200
     except Exception as e:
         return jsonify({'error': str(e)}), 500
@@ -12005,69 +11879,6 @@ def fleet_fetch_cert():
         return jsonify({'success': False, 'error': f'could not fetch the certificate: {type(e).__name__}: {str(e)[:120]}'}), 200
 
 
-@app.route('/fleet/test/<node_id>', methods=['GET'])
-@require_auth
-def test_fleet_node(node_id):
-    """Connectivity test for a specific fleet node.
-    Tests both TequilAPI (port 4050) and toolkit peer API (port 5000).
-    Useful for diagnosing port-forwarding issues without a full restart.
-    """
-    node_entry = next((n for n in _node_registry if n['id'] == node_id), None)
-    if not node_entry:
-        return jsonify({'error': f'Node {node_id!r} not in registry. Check nodes.json.'}), 404
-
-    tequila_url = node_entry.get('url', '')
-    toolkit_url = node_entry.get('toolkit_url', '')
-    api_key     = node_entry.get('toolkit_api_key', '')
-
-    result = {
-        'node_id':    node_id,
-        'label':      node_entry.get('label', node_id),
-        'tequila_url': tequila_url,
-        'toolkit_url': toolkit_url,
-        'tequila': {'ok': False, 'status': None, 'error': None, 'latency_ms': None},
-        'toolkit': {'ok': False, 'status': None, 'error': None, 'latency_ms': None},
-    }
-
-    import time as _t
-
-    # Test TequilAPI
-    if tequila_url:
-        try:
-            t0 = _t.time()
-            r = requests.get(f'{tequila_url}/healthcheck', timeout=8,
-                             headers=MetricsCollector.get_tequilapi_headers())
-            ms = round((_t.time() - t0) * 1000)
-            result['tequila'] = {'ok': r.status_code == 200, 'status': r.status_code,
-                                 'error': None, 'latency_ms': ms}
-        except Exception as e:
-            result['tequila']['error'] = str(e)
-
-    # Test toolkit peer API
-    if toolkit_url:
-        try:
-            hdrs = {'Authorization': f'Bearer {api_key}'} if api_key else {}
-            t0 = _t.time()
-            _v = _peer_verify(node_entry)
-            r = requests.get(f'{toolkit_url}/peer/data', headers=hdrs, timeout=10, verify=_v)
-            ms = round((_t.time() - t0) * 1000)
-            result['toolkit'] = {'ok': r.status_code == 200, 'status': r.status_code,
-                                 'error': None, 'latency_ms': ms}
-            if r.status_code == 401:
-                result['toolkit']['error'] = 'Auth failed — check toolkit_api_key in nodes.json'
-            elif r.status_code == 404:
-                result['toolkit']['error'] = '/peer/data not found — is toolkit v5.5+ running on remote?'
-        except Exception as e:
-            result['toolkit']['error'] = str(e)
-
-    result['summary'] = (
-        'Both OK' if result['tequila']['ok'] and result['toolkit']['ok']
-        else 'TequilAPI OK, toolkit unreachable — check port 5000 forwarding' if result['tequila']['ok']
-        else 'Both unreachable — check IP/firewall'
-    )
-    return jsonify(result), 200
-
-
 @app.route('/fleet/node/<node_id>/proxy/<path:endpoint>', methods=['GET', 'POST'])
 @require_auth
 def fleet_node_proxy(node_id, endpoint):
@@ -12094,7 +11905,7 @@ def fleet_node_proxy(node_id, endpoint):
         'firewall/fail2ban/repair', 'firewall/fail2ban/start', 'firewall/fail2ban/stop',
         'firewall/ufw/add', 'firewall/ufw/delete',
         'system/fail2ban/install',
-        'data/stats', 'data/delete', 'data/retention',
+        'data/stats', 'data/delete', 'data/retention', 'data/integrity-log',
         'data/quality/history', 'data/system/history',
         'analytics/service-split', 'analytics/earnings-efficiency',
         'system/update', 'system/update/status', 'api/update-check',
@@ -12269,48 +12080,6 @@ def get_history():
     return jsonify({'history': history}), 200
 
 
-@app.route('/earnings/snapshots/info', methods=['GET'])
-@require_auth
-def earnings_snapshots_info():
-    """Return snapshot DB stats for the delete UI: total count, oldest, newest, per-period counts."""
-    EarningsDB.init()
-    try:
-        conn = EarningsDB._conn()
-        total = conn.execute("SELECT COUNT(*) FROM earnings_snapshots").fetchone()[0]
-        if total == 0:
-            conn.close()
-            return jsonify({'total': 0, 'oldest': None, 'newest': None, 'periods': {}}), 200
-
-        oldest_row = conn.execute("SELECT time FROM earnings_snapshots ORDER BY time ASC LIMIT 1").fetchone()
-        newest_row = conn.execute("SELECT time FROM earnings_snapshots ORDER BY time DESC LIMIT 1").fetchone()
-        oldest_dt = datetime.fromisoformat(oldest_row['time'].replace('Z', '+00:00'))
-        if oldest_dt.tzinfo is None:
-            oldest_dt = oldest_dt.replace(tzinfo=timezone.utc)
-
-        periods = {}
-        for label, (d_from, d_to) in [('week1',(0,7)),('week2',(7,14)),('week3',(14,21)),('week4',(21,28)),('month1',(0,30)),('month2',(30,60)),('month3',(60,90))]:
-            s = (oldest_dt + timedelta(days=d_from)).isoformat()
-            e = (oldest_dt + timedelta(days=d_to)).isoformat()
-            cnt = conn.execute(
-                "SELECT COUNT(*) FROM earnings_snapshots WHERE time >= ? AND time < ?", (s, e)
-            ).fetchone()[0]
-            periods[label] = {
-                'count': cnt,
-                'from':  s[:10],
-                'to':    e[:10],
-            }
-
-        conn.close()
-        return jsonify({
-            'total':   total,
-            'oldest':  oldest_row['time'][:10],
-            'newest':  newest_row['time'][:10],
-            'periods': periods,
-        }), 200
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
-
-
 @app.route('/earnings/chart', methods=['GET'])
 @require_auth
 def get_earnings_chart():
@@ -12446,46 +12215,6 @@ def get_earnings_chart():
     except Exception as e:
         logger.warning(f'earnings/chart error: {e}')
         return jsonify({'daily': [], 'snapshots': [], 'days': 0, 'error': str(e)}), 200
-
-
-@app.route('/traffic/info', methods=['GET'])
-@require_auth
-def get_traffic_info():
-    """Return traffic DB stats for the delete UI."""
-    TrafficDB.init()
-    try:
-        conn = TrafficDB._conn()
-        total = conn.execute("SELECT COUNT(*) FROM daily_traffic").fetchone()[0]
-        if total == 0:
-            conn.close()
-            return jsonify({'total': 0, 'oldest': None, 'newest': None}), 200
-        oldest = conn.execute("SELECT date FROM daily_traffic ORDER BY date ASC LIMIT 1").fetchone()[0]
-        newest = conn.execute("SELECT date FROM daily_traffic ORDER BY date DESC LIMIT 1").fetchone()[0]
-        conn.close()
-        return jsonify({'total': total, 'oldest': oldest, 'newest': newest}), 200
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
-
-
-@app.route('/uptime/reset', methods=['POST'])
-@require_auth
-def reset_uptime_tracking():
-    """Reset local uptime tracking — wipes uptime_log.json and node_identity.txt."""
-    try:
-        deleted = []
-        if UPTIME_FILE.exists():
-            UPTIME_FILE.unlink()
-            deleted.append('uptime_log.json')
-        if IDENTITY_FILE.exists():
-            IDENTITY_FILE.unlink()
-            deleted.append('node_identity.txt')
-        # Reset in-memory cache
-        MetricsCollector._uptime_log_cache = None if hasattr(MetricsCollector, '_uptime_log_cache') else None
-        logger.info(f"uptime/reset: deleted {deleted}")
-        return jsonify({'deleted': deleted,
-            'message': f'Uptime tracking reset. Deleted: {", ".join(deleted) if deleted else "nothing to delete"}'}), 200
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
 
 
 @app.route('/traffic/history', methods=['GET'])
@@ -12938,31 +12667,6 @@ def sessions_by_wallet():
     except Exception as e:
         logger.warning(f'sessions/by-wallet error: {e}')
         return jsonify({'error': str(e), 'items': [], 'summary': {}}), 200
-
-
-@app.route('/sessions/db/country-debug', methods=['GET'])
-@require_auth
-def sessions_db_country_debug():
-    """Diagnostic: show consumer_country distribution in SessionDB."""
-    try:
-        conn = SessionDB._conn()
-        rows = conn.execute(
-            """SELECT consumer_country, COUNT(*) as cnt,
-                      SUM(CAST(tokens AS REAL))/1e18 as myst
-               FROM sessions
-               WHERE service_type != 'monitoring' AND service_type != 'wireguard'
-               GROUP BY consumer_country
-               ORDER BY cnt DESC LIMIT 50"""
-        ).fetchall()
-        total = conn.execute(
-            "SELECT COUNT(*) FROM sessions WHERE service_type != 'monitoring'"
-        ).fetchone()[0]
-        conn.close()
-        result = [{'country': r['consumer_country'] or '(empty)', 'sessions': r['cnt'],
-                   'myst': round(float(r['myst'] or 0), 4)} for r in rows]
-        return jsonify({'total': total, 'countries': result}), 200
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
 
 
 @app.route('/sessions/db/stats', methods=['GET'])

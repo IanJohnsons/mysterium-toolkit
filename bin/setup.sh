@@ -302,33 +302,54 @@ if [ "${1:-}" = "--tls-only" ]; then
 fi
 
 
-# ============ SETUP MODE SELECTION ============
-echo -e "  ${BOLD}Choose installation type:${NC}"
-echo
-echo -e "  ${CYAN}1. Full install${NC}        — Node on this machine. Full dashboard, CLI, all features."
-echo -e "                        ${DIM}Default. Use this for your main node machine.${NC}"
-echo
-echo -e "  ${CYAN}2. Fleet master${NC}        — Central dashboard to monitor multiple remote nodes."
-echo -e "                        ${DIM}Installs full toolkit. Helps configure nodes.json after setup.${NC}"
-echo
-echo -e "  ${CYAN}3. Lightweight backend${NC} — Backend only, no browser dashboard."
-echo -e "                        ${DIM}For remote nodes monitored by a fleet master.${NC}"
-echo -e "                        ${DIM}No Node.js/npm needed. Minimal resources. Serves /peer/data.${NC}"
-echo
-read -p "  Select (1-3) [default: 1]: " SETUP_MODE_INPUT
-case "${SETUP_MODE_INPUT:-1}" in
-    2) SETUP_MODE=2 ;;
-    3) SETUP_MODE=3 ;;
-    *) SETUP_MODE=1 ;;
-esac
+# ── Who this install belongs to (S2, v1.4.87) ──────────────────────────────
+# Decided once, here. Every file setup writes is handed to this user at the end,
+# and the service runs as this user. Run with sudo, files used to stay owned by
+# root and the service — running as the user — could not open its own database
+# or TLS key and restarted in a loop.
+_REAL_USER="${SUDO_USER:-$(id -un)}"
+[ -z "$_REAL_USER" ] && _REAL_USER="$(id -un)"
+_REAL_HOME=$(getent passwd "$_REAL_USER" 2>/dev/null | cut -d: -f6)
+[ -z "$_REAL_HOME" ] && _REAL_HOME="$HOME"
 
-case $SETUP_MODE in
-    1) echo -e "  ${GREEN}✓ Full install${NC}" ;;
-    2) echo -e "  ${GREEN}✓ Fleet master${NC}" ;;
-    3) echo -e "  ${GREEN}✓ Lightweight backend${NC}" ;;
-esac
-echo
+# Run a command as root (S1, v1.4.87). The old helper called itself and ended
+# in a segfault for every non-root run; a root run without sudo installed (a
+# minimal container) could not use plain `sudo` at all.
+_sudo() {
+    if [ "$(id -u)" = "0" ]; then
+        "$@"
+    else
+        sudo "$@"
+    fi
+}
 
+# Run a command as the install's owner (v1.4.87). Setup is usually started with
+# sudo; pip, npm and the build then ran as root and left root-owned caches in
+# the owner's home (~/.npm), which broke every later update with EACCES.
+_as_user() {
+    if [ "$(id -u)" = "0" ] && [ "$_REAL_USER" != "root" ]; then
+        runuser -u "$_REAL_USER" -- env HOME="$_REAL_HOME" "$@"
+    else
+        "$@"
+    fi
+}
+
+# Hand back what an earlier run as root left in the owner's home.
+_fix_user_caches() {
+    [ "$(id -u)" = "0" ] && [ "$_REAL_USER" != "root" ] || return 0
+    local _d
+    for _d in "$_REAL_HOME/.npm" "$_REAL_HOME/.cache" "$_REAL_HOME/.config/mysterium-toolkit"; do
+        [ -e "$_d" ] && [ -n "$(find "$_d" ! -user "$_REAL_USER" -print -quit 2>/dev/null)" ] \
+            && chown -R "$_REAL_USER:" "$_d" 2>/dev/null
+    done
+    return 0
+}
+
+# SETUP_MODE: 1 = node on this machine, 2 = no node here (watches other nodes),
+# 3 = node on this machine without the web dashboard (no usable Node.js). It is
+# settled by the node check in step 0 and the Node.js check in step 4 — never
+# asked as a question (R1, R6, v1.4.87).
+SETUP_MODE=1
 
 # ── Detect package manager once ──────────────────────────────
 PKG_MGR=""
@@ -340,15 +361,36 @@ command -v apk     >/dev/null 2>&1 && [ -z "$PKG_MGR" ] && PKG_MGR="apk"
 
 # ── Portable process kill — pgrep -af is GNU only ────────────
 _pkill_toolkit() {
-    local pattern="$1"
-    local pids
-    # Kill ALL matching processes — not just from current dir (catches old installs too)
-    if pgrep --help 2>&1 | grep -q -- "-a"; then
-        pids=$(pgrep -af "$pattern" 2>/dev/null | grep -v grep | awk '{print $1}' || true)
-    else
-        pids=$(ps aux 2>/dev/null | grep "$pattern" | grep -v grep | awk '{print $2}' || true)
-    fi
-    [ -n "$pids" ] && echo "$pids" | xargs kill -9 2>/dev/null || true
+    # S14 (v1.4.87): only processes of THIS install (their command line or working
+    # directory is in $TOOLKIT_DIR), and SIGTERM first. It used to SIGKILL every
+    # vite and every backend/app.py on the machine — another install's too.
+    local pattern="$1" pid cmd cwd pids=""
+    for pid in $(pgrep -f "$pattern" 2>/dev/null); do
+        [ "$pid" = "$$" ] && continue
+        cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)
+        cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null)
+        case "$cmd $cwd" in
+            *"$TOOLKIT_DIR"*) pids="$pids $pid" ;;
+        esac
+    done
+    [ -z "$pids" ] && return 0
+    kill $pids 2>/dev/null || true
+    sleep 2
+    for pid in $pids; do
+        kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null
+    done
+    return 0
+}
+
+# S10 (v1.4.87): a fresh machine's package lists are often empty or old; every
+# install then failed with "no installation candidate".
+_APT_UPDATED=false
+_apt_update_once() {
+    [ "$PKG_MGR" = "apt" ] && [ "$_APT_UPDATED" = false ] || return 0
+    _APT_UPDATED=true
+    echo -e "  ${DIM}Refreshing package lists (apt-get update)...${NC}"
+    _sudo apt-get update -qq >/dev/null 2>&1 \
+        || echo -e "  ${YELLOW}⚠ apt-get update failed — installs may use old package lists${NC}"
 }
 
 # ── Install helper — all major distros + Alpine ──────────────
@@ -364,11 +406,12 @@ pkg_install() {
     # missing suite for this distribution and a full disk all looked identical.
     local _pkg_log
     _pkg_log=$(mktemp 2>/dev/null || echo /dev/null)
+    _apt_update_once
     case "$PKG_MGR" in
-        apt)    sudo apt-get install -y -qq "$apt_p" >"$_pkg_log" 2>&1 || true ;;
-        dnf)    sudo dnf install -y -q   "$dnf_p"  >"$_pkg_log" 2>&1 || true ;;
-        yum)    sudo yum install -y -q   "$dnf_p"  >"$_pkg_log" 2>&1 || true ;;
-        pacman) sudo pacman -S --noconfirm "$pac_p" >"$_pkg_log" 2>&1 || true ;;
+        apt)    _sudo apt-get install -y -qq "$apt_p" >"$_pkg_log" 2>&1 || true ;;
+        dnf)    _sudo dnf install -y -q   "$dnf_p"  >"$_pkg_log" 2>&1 || true ;;
+        yum)    _sudo yum install -y -q   "$dnf_p"  >"$_pkg_log" 2>&1 || true ;;
+        pacman) _sudo pacman -S --noconfirm "$pac_p" >"$_pkg_log" 2>&1 || true ;;
         apk)    apk add "$apk_p"                   >"$_pkg_log" 2>&1 || true ;;
         *)      echo -e "  ${YELLOW}⚠ No supported package manager — install ${tool} manually${NC}"; return 0 ;;
     esac
@@ -440,11 +483,11 @@ echo -e "${GREEN}✓ Python $PY_VER${NC}"
 if ! $PYTHON_CMD -m pip --version &> /dev/null; then
     echo -e "${YELLOW}⚠ pip not found. Installing...${NC}"
     if command -v apt &> /dev/null; then
-        sudo apt install -y python3-pip python3-venv 2>/dev/null || true
+        _sudo apt install -y python3-pip python3-venv 2>/dev/null || true
     elif command -v dnf &> /dev/null; then
-        sudo dnf install -y python3-pip 2>/dev/null || true
+        _sudo dnf install -y python3-pip 2>/dev/null || true
     elif command -v pacman &> /dev/null; then
-        sudo pacman -S --noconfirm python-pip 2>/dev/null || true
+        _sudo pacman -S --noconfirm python-pip 2>/dev/null || true
     elif command -v apk &> /dev/null; then
         apk add py3-pip 2>/dev/null || true
     fi
@@ -468,92 +511,104 @@ if ! command -v node &> /dev/null || ! command -v npm &> /dev/null; then
 fi
 echo
 
-# ============ STEP 0: MYSTERIUM NODE DETECTION ============
-echo "Detecting Mysterium node..."
-if [ -f "$TOOLKIT_DIR/scripts/node_install_guide.py" ]; then
-    if ! $PYTHON_CMD "$TOOLKIT_DIR/scripts/node_install_guide.py"; then
-        echo
-        echo -e "${YELLOW}⚠ No local Mysterium node detected on this machine.${NC}"
-        echo
-        echo "  This is expected if you are running the toolkit on a:"
-        echo "    • Server / VPS (without a local node)"
-        echo "    • Management machine monitoring a remote node"
-        echo "    • Second PC pointing at your node machine"
-        echo
-        echo "  Choose how to continue:"
-        echo "    1. Remote mode  — my node runs on ANOTHER machine (enter its IP in the next step)"
-        echo "    2. Fleet mode   — I manage multiple remote nodes via nodes.json"
-        echo "    3. Install node — install a Mysterium node on THIS machine first"
-        echo "    4. Exit"
-        echo
-        read -p "  Select (1-4): " node_choice
-        case "${node_choice:-4}" in
-            1)
-                echo -e "  ${CYAN}Remote mode — you will enter your node's IP in the setup wizard.${NC}"
-                echo
-                ;;
-            2)
-                echo -e "  ${CYAN}Fleet mode — add your nodes to config/nodes.json after setup.${NC}"
-                echo
-                ;;
-            3)
-                if [ -f "$TOOLKIT_DIR/scripts/node_installer.py" ]; then
-                    $PYTHON_CMD "$TOOLKIT_DIR/scripts/node_installer.py" --install
-                else
-                    echo -e "  ${RED}✗ node_installer.py not found${NC}"
-                    exit 1
-                fi
-                ;;
-            *)
-                echo -e "  ${DIM}Exiting. Install a Mysterium node or re-run with remote mode.${NC}"
-                echo -e "  ${DIM}Docs: https://docs.mysterium.network/node-runners/${NC}"
-                exit 1
-                ;;
-        esac
-    fi
-    echo
+# ============ STEP 0: THE NODE ON THIS MACHINE ============
+# v1.4.87: one check, before anything is installed (R1, N2, N17, N18, N20).
+# Running node → carry on. Installed but stopped → say so, offer to start it.
+# No node → install one, or set this toolkit up to watch other nodes only.
+echo "Step 0: Mysterium node on this machine..."
+_node_state() {
+    "$PYTHON_CMD" "$TOOLKIT_DIR/scripts/node_installer.py" --detect 2>/dev/null | head -1
+}
+_show_nodeui_address() {
+    local _ip
+    _ip=$(ip -4 -o route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src"){print $(i+1); exit}}')
+    echo -e "  ${CYAN}NodeUI:${NC} http://${_ip:-<this machine>}:4449"
+    echo -e "  ${DIM}  On a VPS, use an SSH tunnel from your own computer instead:${NC}"
+    echo -e "  ${DIM}    ssh -L 4449:127.0.0.1:4449 ${_REAL_USER}@<server address>${NC}"
+    echo -e "  ${DIM}  then open http://localhost:4449 there.${NC}"
+}
+
+_PREV_LOCAL_NODE=$("$PYTHON_CMD" -c 'import json,sys
+try:
+    d = json.load(open("config/setup.json"))
+except Exception:
+    sys.exit(0)
+print("no" if d.get("local_node") is False else "yes")' 2>/dev/null)
+
+if [ "$_PREV_LOCAL_NODE" = "no" ]; then
+    SETUP_MODE=2
+    echo -e "  ${CYAN}This toolkit has no node of its own — it watches other nodes (kept from the previous setup).${NC}"
 else
-    echo -e "${DIM}  (node_install_guide.py not found — skipping detection)${NC}"
-    echo
+    _NS=$(_node_state)
+    case "${_NS%%	*}" in
+        running)
+            echo -e "  ${GREEN}✓ Node is running${NC} ${DIM}(${_NS#*	})${NC}"
+            ;;
+        stopped)
+            echo -e "  ${YELLOW}⚠ A node is installed here but not running: ${_NS#*	}${NC}"
+            "$PYTHON_CMD" "$TOOLKIT_DIR/scripts/node_installer.py" --install
+            if [ "$(_node_state | cut -f1)" != "running" ]; then
+                echo -e "  ${RED}✗ The node is still not running. Fix that first, then run setup again.${NC}"
+                exit 1
+            fi
+            ;;
+        *)
+            echo
+            echo -e "  ${YELLOW}No Mysterium node found on this machine.${NC}"
+            echo
+            echo -e "  ${CYAN}1)${NC} Install a node here now ${DIM}(recommended)${NC}"
+            echo -e "  ${CYAN}2)${NC} No node here — use this toolkit only to watch other nodes (fleet)"
+            echo -e "  ${CYAN}3)${NC} Stop"
+            echo
+            read -r -p "  Select (1-3): " _node_choice </dev/tty || _node_choice=3
+            case "$_node_choice" in
+                1)
+                    if ! "$PYTHON_CMD" "$TOOLKIT_DIR/scripts/node_installer.py" --install; then
+                        echo -e "  ${RED}✗ The node installation did not finish — nothing else was changed.${NC}"
+                        echo -e "  ${DIM}  Run setup again when you are ready.${NC}"
+                        exit 1
+                    fi
+                    if [ "$(_node_state | cut -f1)" != "running" ]; then
+                        echo -e "  ${RED}✗ The installer finished, but no node is running.${NC}"
+                        echo -e "  ${DIM}  Check: sudo journalctl -u mysterium-node -n 30 --no-pager${NC}"
+                        exit 1
+                    fi
+                    echo
+                    echo -e "  ${BOLD}Finish the node's onboarding now, in NodeUI:${NC}"
+                    _show_nodeui_address
+                    echo -e "  ${DIM}  Accept the terms, choose your node password, claim the node on${NC}"
+                    echo -e "  ${DIM}  mystnodes.com with your MMN API key and set your payout wallet.${NC}"
+                    echo -e "  ${DIM}  Setup asks for that node password later and checks the registration.${NC}"
+                    echo
+                    read -r -p "  Press Enter when the onboarding is done... " _onb </dev/tty || true
+                    ;;
+                2)
+                    SETUP_MODE=2
+                    echo -e "  ${CYAN}No node here — the dashboard will open in the fleet view, where you add your nodes.${NC}"
+                    ;;
+                *)
+                    echo -e "  ${DIM}Stopped. Nothing was changed.${NC}"
+                    exit 0
+                    ;;
+            esac
+            ;;
+    esac
 fi
+echo
 
 # ============ STEP 0.5: STOP RUNNING SERVICE IF ACTIVE ============
+# Stopped for the install, started again in step 13. v1.4.87: no longer
+# disabled — step 12 enables the service on every install, so there is no
+# "switch autostart back on" to forget (it was forgotten before v1.4.59).
 _TOOLKIT_SVC="mysterium-toolkit"
-# v1.4.59: remember whether autostart was on. This step disabled the service and
-# said it would be "re-registered at the end", but nothing re-enabled it — after
-# every re-run of setup the toolkit no longer started at boot, silently.
-_TOOLKIT_WAS_ENABLED=false
-_TOOLKIT_DISABLED_BY_SETUP=false
-if systemctl is-enabled --quiet "$_TOOLKIT_SVC" 2>/dev/null; then
-    _TOOLKIT_WAS_ENABLED=true
-fi
 # "activating" counts too: a unit stuck in a restart loop is not "active", and
 # was left looping underneath the install.
 _TOOLKIT_SVC_STATE=$(systemctl is-active "$_TOOLKIT_SVC" 2>/dev/null)
 if [ "$_TOOLKIT_SVC_STATE" = "active" ] || [ "$_TOOLKIT_SVC_STATE" = "activating" ]; then
-    echo -e "${YELLOW}⚠ Toolkit service is currently running — stopping before install...${NC}"
-    sudo systemctl stop "$_TOOLKIT_SVC" 2>/dev/null || true
-    sudo systemctl disable "$_TOOLKIT_SVC" 2>/dev/null || true
-    _TOOLKIT_DISABLED_BY_SETUP=true
-    if [ "$_TOOLKIT_WAS_ENABLED" = true ]; then
-        echo -e "  ${GREEN}✓ Service stopped — autostart is switched back on at the end${NC}"
-    else
-        echo -e "  ${GREEN}✓ Service stopped${NC}"
-    fi
+    echo -e "${YELLOW}⚠ Toolkit service is running — stopping it for the install (started again at the end)...${NC}"
+    _sudo systemctl stop "$_TOOLKIT_SVC" 2>/dev/null || true
     echo
 fi
-
-# Switches autostart back on when this run switched it off. Called on every
-# path that finishes setup; a no-op when autostart was off or no unit exists.
-_restore_autostart() {
-    [ "$_TOOLKIT_WAS_ENABLED" = true ] && [ "$_TOOLKIT_DISABLED_BY_SETUP" = true ] || return 0
-    [ -f "/etc/systemd/system/${_TOOLKIT_SVC}.service" ] || return 0
-    if sudo systemctl enable "$_TOOLKIT_SVC" >/dev/null 2>&1; then
-        echo -e "  ${GREEN}✓ Autostart switched back on (it was on before setup)${NC}"
-    else
-        echo -e "  ${RED}✗ Could not switch autostart back on — run: sudo systemctl enable $_TOOLKIT_SVC${NC}"
-    fi
-}
 
 # ============ STEP 1: KILL OLD PROCESSES ============
 echo "Step 1: Checking for old processes..."
@@ -692,75 +747,37 @@ fi
 echo
 
 # ============ STEP 3: CHECK EXISTING SETUP ============
+# v1.4.87 (S5, S16): "Update" now runs every step below with the configuration
+# kept. It used to rebuild only Python and the frontend, skip the unit, the
+# helper and sudoers, call a firewall function that was not defined yet, and
+# leave the service stopped. "Fresh install (delete everything)" deleted the
+# configuration only — the label now says so.
+_KEEP_CONFIG=false
 if [ -d "venv" ] && [ -f ".env" ]; then
-    echo "Step 3: Existing setup detected in current directory."
-    echo "Options:"
-    echo "  1. Update existing setup (keep config)"
-    echo "  2. Fresh install (delete everything)"
+    echo "Step 3: Existing setup detected in this directory."
+    echo "  1. Update this install — keep the configuration (recommended)"
+    echo "  2. Start over — delete the configuration (config/setup.json, .env),"
+    echo "     the virtual environment and the frontend build. Tracked data"
+    echo "     (backend/databases) and the fleet list are kept."
     echo "  3. Exit"
     echo
-    read -p "Select (1-3): " choice
-    
-    case $choice in
+    read -r -p "Select (1-3) [1]: " choice </dev/tty || choice=3
+    case "${choice:-1}" in
         1)
-            echo "Updating existing setup..."
-            # v1.4.39: no `source venv/bin/activate` + bare pip. activate exports the
-            # directory the venv was created in; after a move that PATH entry is
-            # gone and `pip` is the system pip, or nothing — reported as success.
-            if venv/bin/python -m pip install -r requirements.txt; then
-                echo -e "  ${GREEN}✓ Python packages updated${NC}"
-            else
-                echo -e "  ${YELLOW}⚠ Python packages NOT updated — the reason is in the output above${NC}"
-            fi
-
-            # Rebuild frontend if not Type 3
-            if [ "$SETUP_MODE" != "3" ] && command -v npm &>/dev/null && [ -d ".build" ]; then
-                echo -e "  Rebuilding frontend..."
-                cp .build/package.json .build/vite.config.js .build/postcss.config.js .build/tailwind.config.js . 2>/dev/null || true
-                cat > index.html << 'HTMLEOF'
-<!DOCTYPE html>
-<html lang="en">
-<head><meta charset="UTF-8"/><meta name="viewport" content="width=device-width,initial-scale=1.0"/>
-<title>Mysterium Dashboard</title></head>
-<body><div id="root"></div><script type="module" src="/frontend/main.jsx"></script></body>
-</html>
-HTMLEOF
-                # v1.4.47: npm output was sent to /dev/null (the failure class fixed
-                # in update.sh in v1.4.35), and success was judged by dist/index.html
-                # existing — which an old build satisfies, so a failed build next
-                # to an old dist/ reported "Frontend rebuilt".
-                mkdir -p logs
-                npm install --legacy-peer-deps > logs/npm_install.log 2>&1
-                _NPM_RC=$?
-                BUILD_OUT=$(npm run build 2>&1)
-                if [ -f "dist/index.html" ] && echo "$BUILD_OUT" | grep -q "built in"; then
-                    echo -e "  ${GREEN}✓ Frontend rebuilt → dist/${NC}"
-                else
-                    echo -e "  ${YELLOW}⚠ Frontend build failed — keeping previous dist/${NC}"
-                    [ "$_NPM_RC" -ne 0 ] && echo -e "  ${DIM}npm install exited $_NPM_RC — log: $(pwd)/logs/npm_install.log${NC}"
-                    echo "$BUILD_OUT" | tail -5
-                fi
-                rm -rf node_modules
-                rm -f vite.config.js postcss.config.js tailwind.config.js package.json package-lock.json index.html
-            fi
-
-            echo -e "${GREEN}✓ Update complete${NC}"
-            echo
-            echo "Step 11.5: Configuring firewall..."
-            _apply_firewall_rules
-            echo
-            _restore_autostart
-            echo "Step 12: Opening menu..."
-            sleep 1
-            "$TOOLKIT_DIR/bin/start.sh"
-            exit 0
+            _KEEP_CONFIG=true
+            echo -e "  ${GREEN}✓ Configuration kept — running every step with it${NC}"
             ;;
         2)
-            echo -e "${YELLOW}Removing old setup...${NC}"
-            rm -rf venv node_modules dist/ .env config/setup.json 2>/dev/null || true
-            sleep 1
+            read -r -p "  Delete the configuration and start over? [y/N]: " _sure </dev/tty || _sure=n
+            if [[ "$_sure" =~ ^[Yy]$ ]]; then
+                rm -rf venv node_modules dist/ .env config/setup.json 2>/dev/null || true
+                echo -e "  ${GREEN}✓ Removed — continuing with a fresh setup${NC}"
+            else
+                echo -e "  ${DIM}Nothing deleted. Exiting.${NC}"
+                exit 0
+            fi
             ;;
-        3)
+        *)
             exit 0
             ;;
     esac
@@ -784,8 +801,8 @@ UDEV_CONTENT='ACTION=="add", SUBSYSTEM=="net", KERNEL=="myst*", RUN+="/usr/bin/v
 if [ -f "$UDEV_RULE" ] && grep -qF "$UDEV_CONTENT" "$UDEV_RULE" 2>/dev/null; then
     echo -e "  ${GREEN}✓ udev rule for myst* vnstat tracking (already installed)${NC}"
 else
-    if echo "$UDEV_CONTENT" | sudo tee "$UDEV_RULE" > /dev/null 2>&1; then
-        sudo udevadm control --reload-rules 2>/dev/null || true
+    if echo "$UDEV_CONTENT" | _sudo tee "$UDEV_RULE" > /dev/null 2>&1; then
+        _sudo udevadm control --reload-rules 2>/dev/null || true
         echo -e "  ${GREEN}✓ udev rule installed: myst* interfaces auto-registered with vnstat${NC}"
     else
         echo -e "  ${YELLOW}⚠ Could not install udev rule — myst* vnstat tracking via toolkit fallback only${NC}"
@@ -838,7 +855,7 @@ if ! command -v sqlite3 &> /dev/null; then
     if [ -n "$_SQLITE_URL" ]; then
         _SQLITE_DEB="$TOOLKIT_DIR/logs/sqlite3.deb"
         mkdir -p "$TOOLKIT_DIR/logs"
-        curl -fsSL "$_SQLITE_URL" -o "$_SQLITE_DEB" 2>/dev/null &&             sudo dpkg -i --force-depends "$_SQLITE_DEB" >/dev/null 2>&1 &&             rm -f "$_SQLITE_DEB" &&             echo -e "  ${GREEN}✓ sqlite3 installed from snapshot${NC}" ||             echo -e "  ${YELLOW}⚠ Could not install sqlite3 — some features may be limited${NC}"
+        curl -fsSL "$_SQLITE_URL" -o "$_SQLITE_DEB" 2>/dev/null &&             _sudo dpkg -i --force-depends "$_SQLITE_DEB" >/dev/null 2>&1 &&             rm -f "$_SQLITE_DEB" &&             echo -e "  ${GREEN}✓ sqlite3 installed from snapshot${NC}" ||             echo -e "  ${YELLOW}⚠ Could not install sqlite3 — some features may be limited${NC}"
     fi
 fi
 
@@ -848,9 +865,9 @@ if command -v irqbalance &> /dev/null || systemctl is-active irqbalance &> /dev/
 else
     echo -e "  ${YELLOW}⚠ irqbalance not found — installing...${NC}"
     case "$PKG_MGR" in
-        apt)    sudo apt-get install -y -qq irqbalance >/dev/null 2>&1 || true ;;
-        dnf|yum) sudo dnf install -y irqbalance >/dev/null 2>&1 || true ;;
-        pacman) sudo pacman -S --noconfirm irqbalance >/dev/null 2>&1 || true ;;
+        apt)    _sudo apt-get install -y -qq irqbalance >/dev/null 2>&1 || true ;;
+        dnf|yum) _sudo dnf install -y irqbalance >/dev/null 2>&1 || true ;;
+        pacman) _sudo pacman -S --noconfirm irqbalance >/dev/null 2>&1 || true ;;
         apk)    apk add irqbalance >/dev/null 2>&1 || true ;;
     esac
     command -v irqbalance >/dev/null 2>&1 && echo -e "  ${GREEN}✓ irqbalance installed${NC}" || echo -e "  ${YELLOW}⚠ irqbalance install failed (non-fatal)${NC}"
@@ -862,9 +879,9 @@ if command -v conntrack &> /dev/null; then
 else
     echo -e "  ${YELLOW}⚠ conntrack not found — installing...${NC}"
     case "$PKG_MGR" in
-        apt)    sudo apt-get install -y -qq conntrack >/dev/null 2>&1 || true ;;
-        dnf|yum) sudo dnf install -y conntrack-tools >/dev/null 2>&1 || true ;;
-        pacman) sudo pacman -S --noconfirm conntrack-tools >/dev/null 2>&1 || true ;;
+        apt)    _sudo apt-get install -y -qq conntrack >/dev/null 2>&1 || true ;;
+        dnf|yum) _sudo dnf install -y conntrack-tools >/dev/null 2>&1 || true ;;
+        pacman) _sudo pacman -S --noconfirm conntrack-tools >/dev/null 2>&1 || true ;;
         apk)    apk add conntrack-tools >/dev/null 2>&1 || true ;;
     esac
     command -v conntrack >/dev/null 2>&1 && echo -e "  ${GREEN}✓ conntrack installed${NC}" || echo -e "  ${YELLOW}⚠ conntrack install failed (non-fatal)${NC}"
@@ -897,11 +914,11 @@ _install_nodejs_binary() {
     local _node_tar="$TOOLKIT_DIR/logs/node18.tar.xz"
     mkdir -p "$TOOLKIT_DIR/logs"
     if curl -fsSL "$_node_url" -o "$_node_tar"; then
-        sudo tar -xJf "$_node_tar" -C /usr/local --strip-components=1 --no-same-owner
+        _sudo tar -xJf "$_node_tar" -C /usr/local --strip-components=1 --no-same-owner
         rm -f "$_node_tar"
         # Fix npm symlink if needed
         if ! npm --version >/dev/null 2>&1; then
-            sudo ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm 2>/dev/null || true
+            _sudo ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm 2>/dev/null || true
         fi
         echo -e "  ${GREEN}✓ Node.js 18 installed from nodejs.org${NC}"
         return 0
@@ -918,63 +935,86 @@ _fix_npm_if_broken() {
         local _npm_tar="$TOOLKIT_DIR/logs/npm.tgz"
         mkdir -p "$TOOLKIT_DIR/logs"
         if curl -fsSL https://registry.npmjs.org/npm/-/npm-8.19.4.tgz -o "$_npm_tar"; then
-            sudo rm -rf /usr/local/lib/node_modules/npm
-            sudo tar -xzf "$_npm_tar" -C /usr/local/lib/node_modules
-            sudo mv /usr/local/lib/node_modules/package /usr/local/lib/node_modules/npm 2>/dev/null || true
-            sudo ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm
+            _sudo rm -rf /usr/local/lib/node_modules/npm
+            _sudo tar -xzf "$_npm_tar" -C /usr/local/lib/node_modules
+            _sudo mv /usr/local/lib/node_modules/package /usr/local/lib/node_modules/npm 2>/dev/null || true
+            _sudo ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm
             rm -f "$_npm_tar"
             echo -e "  ${GREEN}✓ npm reinstalled${NC}"
         fi
     fi
 }
 
+# v1.4.87: Node.js and npm are checked separately (T8) — a machine with Node.js
+# but without npm stopped at the frontend build, after everything else had been
+# installed. A machine where no usable Node.js 18+ can be had (ARMv6, a Pi Zero)
+# continues without the web dashboard instead of failing (S7); everything else,
+# the firewall and the node checks included, still runs (S8).
+_node_major() { node --version 2>/dev/null | sed -n 's/^v\([0-9][0-9]*\).*/\1/p'; }
+_node_ok() { local m; m=$(_node_major); [ -n "$m" ] && [ "$m" -ge 18 ] 2>/dev/null; }
+
 if ! command -v node &> /dev/null; then
     echo -e "${YELLOW}Installing Node.js...${NC}"
-    _installed_via_pkg=false
-    case "$_ARCH" in
-        armv6l)
-            echo -e "  ${YELLOW}⚠ ARMv6 detected (Pi Zero/Pi 1) — only apt-provided Node.js available${NC}"
-            sudo apt-get update -qq >/dev/null 2>&1
-            sudo apt-get install -y -qq nodejs npm >/dev/null 2>&1 || true ;;
-        *)
-            case "$PKG_MGR" in
-                apt)
-                    sudo apt-get update -qq >/dev/null 2>&1
-                    sudo apt-get install -y -qq nodejs npm >/dev/null 2>&1 && _installed_via_pkg=true || true ;;
-                dnf|yum) sudo dnf install -y nodejs npm >/dev/null 2>&1 && _installed_via_pkg=true || true ;;
-                pacman) sudo pacman -S --noconfirm nodejs npm >/dev/null 2>&1 && _installed_via_pkg=true || true ;;
-                apk)    apk add nodejs npm >/dev/null 2>&1 && _installed_via_pkg=true || true ;;
-            esac ;;
+    _apt_update_once
+    case "$PKG_MGR" in
+        apt)     _sudo apt-get install -y -qq nodejs npm >/dev/null 2>&1 || true ;;
+        dnf|yum) _sudo dnf install -y nodejs npm >/dev/null 2>&1 || true ;;
+        pacman)  _sudo pacman -S --noconfirm nodejs npm >/dev/null 2>&1 || true ;;
+        apk)     _sudo apk add nodejs npm >/dev/null 2>&1 || true ;;
     esac
-    # If package manager failed or node still not found — fallback to binary download
-    if ! command -v node &> /dev/null || [ "$_installed_via_pkg" = "false" ]; then
-        echo -e "  ${YELLOW}Package manager install failed or unavailable — trying direct download...${NC}"
-        _install_nodejs_binary || true
-    fi
 fi
-
-# Fix broken npm before version check
+if command -v node &> /dev/null && ! _node_ok && [ "$_ARCH" != "armv6l" ]; then
+    echo -e "${YELLOW}⚠ Node.js $(node --version 2>/dev/null) is too old — the dashboard build needs v18 or newer.${NC}"
+    _install_nodejs_binary || true
+elif ! command -v node &> /dev/null && [ "$_ARCH" != "armv6l" ]; then
+    _install_nodejs_binary || true
+fi
+if _node_ok && ! command -v npm &> /dev/null; then
+    echo -e "${YELLOW}Node.js is here but npm is not — installing npm...${NC}"
+    _apt_update_once
+    case "$PKG_MGR" in
+        apt)     _sudo apt-get install -y -qq npm >/dev/null 2>&1 || true ;;
+        dnf|yum) _sudo dnf install -y npm >/dev/null 2>&1 || true ;;
+        pacman)  _sudo pacman -S --noconfirm npm >/dev/null 2>&1 || true ;;
+        apk)     _sudo apk add npm >/dev/null 2>&1 || true ;;
+    esac
+fi
 _fix_npm_if_broken
 
-NODE_VERSION=$(node --version 2>&1)
-# Minimum version check — need v18+ (Vite requires crypto.getRandomValues)
-_NODE_MAJOR=$(echo "$NODE_VERSION" | sed 's/v\([0-9]*\).*/\1/')
-if [ -n "$_NODE_MAJOR" ] && [ "$_NODE_MAJOR" -lt 18 ] 2>/dev/null; then
-    echo -e "${YELLOW}⚠ Node.js ${NODE_VERSION} is too old — need v18 or higher. Upgrading...${NC}"
-    _install_nodejs_binary || {
-        echo -e "${RED}✗ Could not install Node.js 18. Build will fail.${NC}"
-        echo -e "  ${DIM}Manual fix: curl -fsSL https://nodejs.org/dist/v18.20.4/node-v18.20.4-linux-x64.tar.xz | sudo tar -xJ -C /usr/local --strip-components=1${NC}"
-        exit 1
-    }
+if _node_ok && command -v npm &> /dev/null; then
     NODE_VERSION=$(node --version 2>&1)
+    echo -e "${GREEN}✓ Node.js: $NODE_VERSION, npm $(npm --version 2>/dev/null)${NC}"
+elif [ "$SETUP_MODE" = "2" ]; then
+    echo -e "${RED}✗ No usable Node.js 18+ with npm on this machine.${NC}"
+    echo -e "  ${DIM}A toolkit that only watches other nodes needs the web dashboard,${NC}"
+    echo -e "  ${DIM}which is built with Node.js. Install Node.js 18 or newer and npm, then run setup again.${NC}"
+    exit 1
+else
+    SETUP_MODE=3
+    echo -e "${YELLOW}⚠ No usable Node.js 18+ with npm here — continuing without the web dashboard.${NC}"
+    echo -e "  ${DIM}The toolkit still collects everything, serves the terminal dashboard (./start.sh)${NC}"
+    echo -e "  ${DIM}and can be added to a fleet master, which shows it in its own web dashboard.${NC}"
 fi
-echo -e "${GREEN}✓ Node.js: $NODE_VERSION${NC}"
 echo
 
 # ============ STEP 5: CREATE VENV ============
+# From here on the install is built as its owner (S2, v1.4.87).
+if [ "$(id -u)" = "0" ] && [ "$_REAL_USER" != "root" ]; then
+    chown -R "$_REAL_USER:" "$TOOLKIT_DIR" 2>/dev/null || true
+    _fix_user_caches
+fi
 echo "Step 5: Creating virtual environment..."
-python3 -m venv "$TOOLKIT_DIR/venv"
-echo -e "${GREEN}✓ Venv created${NC}"
+# S11 (v1.4.87): the Python found in the pre-flight check (it can be a pyenv
+# one), not whatever python3 is first on PATH — and checked, not assumed.
+if [ -x "$TOOLKIT_DIR/venv/bin/python" ] && "$TOOLKIT_DIR/venv/bin/python" -c 'import sys' 2>/dev/null; then
+    echo -e "${GREEN}✓ Venv present${NC}"
+elif _as_user "$PYTHON_CMD" -m venv "$TOOLKIT_DIR/venv" && [ -x "$TOOLKIT_DIR/venv/bin/python" ]; then
+    echo -e "${GREEN}✓ Venv created ($("$TOOLKIT_DIR/venv/bin/python" --version 2>&1))${NC}"
+else
+    echo -e "${RED}✗ Could not create the virtual environment${NC}"
+    echo -e "  ${DIM}Debian/Ubuntu: sudo apt install python3-venv — then run setup again${NC}"
+    exit 1
+fi
 echo
 
 # ============ STEP 6: INSTALL PYTHON PACKAGES ============
@@ -987,10 +1027,10 @@ VENV_PYTHON="$TOOLKIT_DIR/venv/bin/python"
 if ! "$VENV_PYTHON" -m pip --version > /dev/null 2>&1; then
     echo -e "  ${YELLOW}⚠ venv has no usable pip — recreating venv${NC}"
     rm -rf "$TOOLKIT_DIR/venv"
-    python3 -m venv "$TOOLKIT_DIR/venv"
+    _as_user "$PYTHON_CMD" -m venv "$TOOLKIT_DIR/venv"
 fi
-"$VENV_PYTHON" -m pip install --upgrade pip setuptools wheel > /dev/null 2>&1 || true
-if "$VENV_PYTHON" -m pip install -r requirements.txt; then
+_as_user "$VENV_PYTHON" -m pip install --upgrade pip setuptools wheel > /dev/null 2>&1 || true
+if _as_user "$VENV_PYTHON" -m pip install -r requirements.txt; then
     echo -e "${GREEN}✓ Python packages installed${NC}"
 else
     echo -e "${RED}✗ pip install failed — the reason is in the output above${NC}"
@@ -1008,10 +1048,10 @@ if [ "$_SETUP_REAL_USER" != "root" ]; then
     chown -R "$_SETUP_REAL_USER:" logs/ 2>/dev/null || true
 fi
 
-# Modus 3: lightweight backend — no frontend needed
+# No usable Node.js (step 4): no web dashboard to build.
 if [ "$SETUP_MODE" = "3" ]; then
-    echo -e "  ${DIM}Lightweight mode — skipping frontend build (backend-only install)${NC}"
-    echo -e "  ${DIM}The /peer/data endpoint will be available for fleet masters to read.${NC}"
+    echo -e "  ${DIM}Skipped — no usable Node.js on this machine (see step 4).${NC}"
+    echo -e "  ${DIM}A fleet master can still read this toolkit and show it in its dashboard.${NC}"
     echo
 else
 
@@ -1033,7 +1073,9 @@ fi
 echo -e "  Installing npm packages..."
 _NPM_LOG="$TOOLKIT_DIR/logs/npm_install.log"
 mkdir -p "$TOOLKIT_DIR/logs"
-if ! npm install --legacy-peer-deps > "$_NPM_LOG" 2>&1; then
+[ "$(id -u)" = "0" ] && [ "$_REAL_USER" != "root" ] \
+    && chown "$_REAL_USER:" package.json vite.config.js postcss.config.js tailwind.config.js index.html "$TOOLKIT_DIR/logs" 2>/dev/null
+if ! _as_user npm install --legacy-peer-deps > "$_NPM_LOG" 2>&1; then
     echo -e "  ${RED}✗ npm install failed. Build log:${NC}"
     tail -20 "$_NPM_LOG"
     exit 1
@@ -1045,7 +1087,7 @@ echo -e "  ${GREEN}✓ npm packages installed${NC}"
 rm -rf dist/ 2>/dev/null || true
 
 echo -e "  Building React app..."
-BUILD_LOG=$(npm run build 2>&1)
+BUILD_LOG=$(_as_user npm run build 2>&1)
 BUILD_EXIT=$?
 
 # Primary check: did vite produce dist/index.html?
@@ -1065,7 +1107,7 @@ else
     echo
     echo -e "  ${RED}Setup cannot continue without a working frontend build.${NC}"
     echo -e "  ${YELLOW}Common causes:${NC}"
-    echo -e "  ${DIM}  • Node.js version too old (need 16+): node --version${NC}"
+    echo -e "  ${DIM}  • Node.js version too old (need 18+): node --version${NC}"
     echo -e "  ${DIM}  • Missing system dependency: check errors above${NC}"
     echo -e "  ${DIM}  • Syntax error in Dashboard.jsx: check the build output${NC}"
     echo
@@ -1104,7 +1146,11 @@ PYEOF
     if [ "$_CFG_VALID" = "yes" ]; then
         echo
         echo -e "  ${CYAN}Existing configuration found in config/setup.json${NC}"
-        read -p "  Keep existing configuration and skip setup wizard? [Y/n]: " _keep_cfg
+        if [ "$_KEEP_CONFIG" = true ]; then
+            _keep_cfg=Y
+        else
+            read -r -p "  Keep existing configuration and skip setup wizard? [Y/n]: " _keep_cfg </dev/tty || _keep_cfg=Y
+        fi
         case "${_keep_cfg:-Y}" in
             [nN]|[nN][oO])
                 echo -e "  ${DIM}Running fresh setup wizard...${NC}"
@@ -1219,266 +1265,24 @@ print(sum(1 for x in n if isinstance(x, str) or (isinstance(x, dict) and (x.get(
     fi
 fi
 
-# ============ STEP 8.5: FLEET MASTER CONFIGURATION (modus 2 only) ============
-if [ "$SETUP_MODE" = "2" ]; then
-    echo "Step 8.5: Fleet master configuration..."
-    echo
-    echo -e "  ${CYAN}${BOLD}Fleet mode lets you monitor multiple nodes from this dashboard.${NC}"
-    echo -e "  ${DIM}  Each node needs its own toolkit backend running.${NC}"
-    echo -e "  ${DIM}  This machine will read data from each node via /peer/data.${NC}"
-    echo
-    NODES_JSON="$TOOLKIT_DIR/config/nodes.json"
-    if [ -f "$NODES_JSON" ]; then
-        echo -e "  ${GREEN}✓ nodes.json already exists — keeping existing config${NC}"
-        echo -e "  ${DIM}  Edit $NODES_JSON to add or remove nodes.${NC}"
-    else
-        echo -e "  ${YELLOW}No nodes.json found. Create one now?${NC}"
-        echo
-        echo "  Each node entry needs:"
-        echo -e "  ${DIM}  id          — unique name (no spaces), e.g. vps-de${NC}"
-        echo -e "  ${DIM}  label       — display name, e.g. VPS Germany${NC}"
-        echo -e "  ${DIM}  url         — TequilAPI address, e.g. http://host:4050${NC}"
-        echo -e "  ${DIM}  toolkit_url — toolkit backend, e.g. http://host:5000${NC}"
-        echo -e "  ${DIM}  toolkit_api_key — dashboard_api_key from that node's setup.json${NC}"
-        echo
-        read -p "  Create a nodes.json template now? [y/N]: " fleet_create
-        case "${fleet_create:-N}" in
-            [yY]|[yY][eE][sS])
-                ;;
-            *)
-                echo -e "  ${DIM}Skipped. Use the ⊕ Add Node button in the dashboard to add nodes.${NC}"
-                fleet_create="n"
-                ;;
-        esac
-        case "${fleet_create:-N}" in
-            [yY]|[yY][eE][sS])
-                mkdir -p "$TOOLKIT_DIR/config"
-                cat > "$NODES_JSON" << 'NODES_EOF'
-{
-  "nodes": [
-    {
-      "id": "node1",
-      "label": "My First Node",
-      "url": "http://REPLACE_WITH_NODE_IP:4050",
-      "toolkit_url": "http://REPLACE_WITH_NODE_IP:5000",
-      "toolkit_api_key": "REPLACE_WITH_DASHBOARD_API_KEY"
-    },
-    {
-      "id": "node2",
-      "label": "My Second Node — example with TLS",
-      "url": "http://REPLACE_WITH_NODE_IP:4050",
-      "toolkit_url": "https://REPLACE_WITH_NODE_IP:5000",
-      "toolkit_api_key": "REPLACE_WITH_DASHBOARD_API_KEY",
-      "tls_cert": "config/tls/peers/node2.pem"
-    }
-  ]
-}
-NODES_EOF
-                echo -e "  ${GREEN}✓ Template created: config/nodes.json${NC}"
-                echo -e "  ${YELLOW}  → Edit this file and replace REPLACE_WITH_* values before starting.${NC}"
-                echo -e "  ${DIM}  Find the api key in each node's config/setup.json${NC}"
-                echo -e "  ${DIM}  TLS: node2 shows how to reach a node over https. Copy that node's${NC}"
-                echo -e "  ${DIM}  config/tls/cert.pem to this machine and point tls_cert at it.${NC}"
-                echo -e "  ${DIM}  Plain http nodes need no tls fields — a mixed fleet is fine.${NC}"
-                ;;
-        esac
-    fi
-    echo
-fi
-
-# ============ STEP 11: APPLY & PERSIST KERNEL TUNING ============
-# Only relevant when the Mysterium node runs ON THIS machine (local mode).
-# Skip automatically for remote/server deployments where the node is elsewhere.
-TOOLKIT_MODE=$(python3 -c "
-import json, pathlib
-cfg = pathlib.Path('config/setup.json')
-if cfg.exists():
-    d = json.loads(cfg.read_text())
-    print(d.get('toolkit_mode', 'local'))
-else:
-    print('local')
-" 2>/dev/null || echo "local")
-
-if [ "$TOOLKIT_MODE" = "remote" ]; then
-    echo "Step 11: Kernel tuning — skipped (remote mode, node is not on this machine)."
-    echo -e "  ${DIM}Kernel optimisations are for the machine running the node itself.${NC}"
-    echo -e "  ${DIM}Run setup on your node machine to apply them there.${NC}"
-    echo ""
-else
-
-# ── Check sudo capability before asking ──────────────────────────────────────
-HAVE_SUDO=false
-if [ "$(id -u)" = "0" ]; then
-    # Already root — no sudo needed
-    HAVE_SUDO=true
-elif sudo -n true 2>/dev/null; then
-    # Passwordless sudo available (NOPASSWD in sudoers or SSH agent)
-    HAVE_SUDO=true
-fi
-
-if [ "$HAVE_SUDO" = "false" ]; then
-    echo "Step 11: Kernel tuning — skipped."
-    echo ""
-    echo -e "  ${YELLOW}⚠ Sudo requires a password on this machine.${NC}"
-    echo -e "  ${DIM}Kernel optimisations need root. To apply them later, run:${NC}"
-    echo -e "  ${DIM}  sudo python3 scripts/system_health.py --health-fix --health-persist${NC}"
-    echo -e "  ${DIM}Or open the System Health panel in the dashboard and click 'Fix All'.${NC}"
-    echo ""
-elif [ "$SETUP_MODE" = "3" ]; then
-    echo "Step 11: Skipping kernel tuning (lightweight backend mode)..."
-    echo -e "  ${DIM}Kernel optimisations are for node machines only. Skipped.${NC}"
-    echo
-else
-echo "Step 11: Applying system optimisations for Mysterium node..."
-echo ""
-
-# Detect the environment — a VM and a container need opposite treatment here.
-#
-# `systemd-detect-virt --quiet` returns 0 for both, and until v1.4.18 that was
-# the whole check: a container was called a "virtual machine" and then told that
-# network tuning "will still be applied". It cannot be. A container shares the
-# host kernel, so sysctl writes either fail or reach out of the container, and
-# /etc/sysctl.d is frequently read-only. A VM has its own kernel and the tuning
-# is exactly right there.
-#
-# This is the same distinction scripts/system_health.py already makes; it simply
-# never reached this file.
-IS_VIRTUAL=false
-IS_CONTAINER=false
-VIRT_TYPE=""
-
-if systemd-detect-virt --container --quiet 2>/dev/null; then
-    IS_CONTAINER=true
-    IS_VIRTUAL=true
-    VIRT_TYPE=$(systemd-detect-virt --container 2>/dev/null || echo "container")
-elif grep -qE "docker|lxc|kubepods|containerd" /proc/1/cgroup 2>/dev/null; then
-    IS_CONTAINER=true
-    IS_VIRTUAL=true
-    VIRT_TYPE="container"
-elif systemd-detect-virt --quiet 2>/dev/null; then
-    IS_VIRTUAL=true
-    VIRT_TYPE=$(systemd-detect-virt 2>/dev/null || echo "vm")
-elif grep -qE "^flags.*hypervisor" /proc/cpuinfo 2>/dev/null; then
-    IS_VIRTUAL=true
-    VIRT_TYPE="vm"
-fi
-
-if [ "$IS_CONTAINER" = "true" ]; then
-    echo -e "  ${CYAN}ℹ Container detected ($VIRT_TYPE)${NC}"
-    echo -e "  ${DIM}  Kernel tuning will be SKIPPED — the kernel belongs to the host.${NC}"
-    echo -e "  ${DIM}  Writing sysctl here either fails or affects the host, and modules${NC}"
-    echo -e "  ${DIM}  cannot be loaded from inside a container.${NC}"
-elif [ "$IS_VIRTUAL" = "true" ]; then
-    echo -e "  ${CYAN}ℹ Virtual machine detected ($VIRT_TYPE)${NC}"
-    echo -e "  ${DIM}  CPU governor and IRQ tuning will be skipped (not applicable on VPS).${NC}"
-    echo -e "  ${DIM}  Network tuning (BBR, buffers, ip_forward) will still be applied.${NC}"
-fi
-echo ""
-echo "  This applies and persists kernel network tuning, BBR congestion"
-echo "  control, and NIC settings so they survive reboot."
-echo ""
-read -p "  Apply and persist all system optimisations? [Y/n]: " -r OPT_REPLY
-OPT_REPLY="${OPT_REPLY:-Y}"
-if [[ "$OPT_REPLY" =~ ^[Yy]$ ]]; then
-    echo ""
-    HEALTH_FLAGS="--health-fix --health-persist"
-    [ "$IS_VIRTUAL" = "true" ] && HEALTH_FLAGS="$HEALTH_FLAGS --vps-mode"
-    if python3 scripts/system_health.py $HEALTH_FLAGS 2>/dev/null; then
-        echo -e "  ${GREEN}✓ System optimisations applied and persisted${NC}"
-    else
-        # Fallback: apply only VPS-safe network tuning directly
-        echo -e "  ${YELLOW}⚠ Auto-optimisation had issues — applying network fixes manually...${NC}"
-
-        # 1. Kernel network tuning (sysctl)
-        #
-        # Skipped entirely in a container: the kernel is the host's, so these
-        # either fail or change settings outside this machine's scope.
-        if [ "$IS_CONTAINER" = "true" ]; then
-            echo -e "  ${DIM}  Skipping sysctl — container shares the host kernel${NC}"
-        else
-        # ip_forward is the one that decides whether the node routes a single
-        # byte. Losing it silently produced a node that looked healthy, stayed in
-        # discovery and carried nothing, so it reports rather than shrugs.
-        _sysctl_set() {
-            local key="$1" val="$2"
-            if sudo sysctl -w "${key}=${val}" >/dev/null 2>&1; then
-                return 0
-            fi
-            echo -e "  ${YELLOW}⚠ could not set ${key}=${val}${NC}"
-            return 1
-        }
-        _sysctl_set net.ipv4.ip_forward 1 \
-            || echo -e "  ${RED}    the node will not route traffic without this${NC}"
-        _sysctl_set net.core.rmem_max 134217728
-        _sysctl_set net.core.wmem_max 134217728
-        _sysctl_set net.ipv4.tcp_congestion_control bbr
-        _sysctl_set net.core.default_qdisc fq
-        fi
-
-        # Persist sysctl settings
-        sudo mkdir -p /etc/sysctl.d 2>/dev/null
-        cat << 'SYSCTL_EOF' | sudo tee /etc/sysctl.d/99-mysterium-node.conf >/dev/null
-# Mysterium Node Toolkit — network tuning (persisted at setup)
-net.ipv4.ip_forward = 1
-net.core.rmem_max = 134217728
-net.core.wmem_max = 134217728
-net.ipv4.tcp_rmem = 4096 87380 134217728
-net.ipv4.tcp_wmem = 4096 65536 134217728
-net.ipv4.tcp_congestion_control = bbr
-net.core.default_qdisc = fq
-net.core.netdev_max_backlog = 16384
-vm.swappiness = 60
-# nf_conntrack_max is deliberately NOT set here. Since v1.4.5 the Connection
-# Tracking health check sizes it against the number of active tunnels — 128K below
-# five, 256K up to nineteen, 512K above — so a fixed 524288 written at install time
-# would both contradict that and reserve roughly 150 MB of kernel memory on a node
-# that may never need it. Use the health check to set and persist it.
-SYSCTL_EOF
-        # The success line used to print no matter what tee returned. On a
-        # read-only /etc/sysctl.d — common in containers — setup announced that
-        # the tuning was persisted while nothing had been written, and the
-        # settings vanished at the next reboot with no record of why.
-        if [ -s /etc/sysctl.d/99-mysterium-node.conf ]; then
-            echo -e "  ${GREEN}✓ sysctl settings persisted to /etc/sysctl.d/99-mysterium-node.conf${NC}"
-        else
-            echo -e "  ${YELLOW}⚠ could not persist sysctl settings — /etc/sysctl.d not writable${NC}"
-            echo -e "  ${DIM}    the live values above still apply until reboot${NC}"
-        fi
-
-        # 2. BBR module
-        echo tcp_bbr | sudo tee /etc/modules-load.d/tcp_bbr.conf >/dev/null 2>&1 || true
-        sudo modprobe tcp_bbr 2>/dev/null || true
-
-        # 3. CPU governor — v1.4.40: not installed any more.
-        # This wrote a boot service that pinned every core to `performance` on
-        # every start. A node spends its time waiting on packets, so there is
-        # nothing measurable to win, and on a Raspberry Pi it means heat and
-        # throttling. Setting the governor is the operator's call; the toolkit
-        # says what it sees under System Health and gives the command.
-        echo -e "  ${DIM}  CPU governor left as the system has it — see System Health for the command${NC}"
-    fi
-    echo ""
-else
-    echo -e "  ${YELLOW}⚠ Skipped — run System Health panel in the dashboard to apply later${NC}"
-    echo ""
-fi
-fi  # end HAVE_SUDO check
-fi  # end toolkit_mode=local check
+# v1.4.87: no nodes.json template here (step 8.5 is gone). A fleet is built in
+# the dashboard with ⊕ Add Node; a toolkit with no node of its own (step 0,
+# choice 2) opens in the fleet view for exactly that.
 
 # ── vnstat: extend day retention to 3 years (1095 days) ──────────────
 if command -v vnstat &>/dev/null; then
     VNSTAT_CONF="/etc/vnstat.conf"
     if [ -f "$VNSTAT_CONF" ]; then
         if grep -q "DayEntries" "$VNSTAT_CONF"; then
-            sudo sed -i 's/DayEntries.*/DayEntries 1095/' "$VNSTAT_CONF" 2>/dev/null &&                 echo -e "  ${GREEN}✓ vnstat: DayEntries set to 1095 (3 years)${NC}" || true
+            _sudo sed -i 's/DayEntries.*/DayEntries 1095/' "$VNSTAT_CONF" 2>/dev/null &&                 echo -e "  ${GREEN}✓ vnstat: DayEntries set to 1095 (3 years)${NC}" || true
         else
-            echo "DayEntries 1095" | sudo tee -a "$VNSTAT_CONF" >/dev/null 2>&1 &&                 echo -e "  ${GREEN}✓ vnstat: DayEntries 1095 added${NC}" || true
+            echo "DayEntries 1095" | _sudo tee -a "$VNSTAT_CONF" >/dev/null 2>&1 &&                 echo -e "  ${GREEN}✓ vnstat: DayEntries 1095 added${NC}" || true
         fi
         # Also set MonthEntries to 36 (3 years of monthly totals — default is already unlimited but be explicit)
         if grep -q "MonthEntries" "$VNSTAT_CONF"; then
-            sudo sed -i 's/MonthEntries.*/MonthEntries 36/' "$VNSTAT_CONF" 2>/dev/null || true
+            _sudo sed -i 's/MonthEntries.*/MonthEntries 36/' "$VNSTAT_CONF" 2>/dev/null || true
         fi
-        sudo systemctl restart vnstat 2>/dev/null || sudo service vnstat restart 2>/dev/null || true
+        _sudo systemctl restart vnstat 2>/dev/null || _sudo service vnstat restart 2>/dev/null || true
     else
         echo -e "  ${DIM}vnstat.conf not found — skipping day retention config${NC}"
     fi
@@ -1548,18 +1352,9 @@ case "$_FW_TYPE" in
         echo -e "  ${DIM}  master allowed if this node is in a fleet. System Health → Dashboard Exposure${NC}"
         echo -e "  ${DIM}  checks this and gives the commands.${NC}"
 
-        # Open Mysterium node ports if node is local
-        TOOLKIT_MODE=$(python3 -c "
-import json, pathlib
-cfg = pathlib.Path('config/setup.json')
-if cfg.exists():
-    d = json.loads(cfg.read_text())
-    print(d.get('toolkit_mode', 'local'))
-else:
-    print('local')
-" 2>/dev/null || echo "local")
-
-        if [ "$TOOLKIT_MODE" = "local" ]; then
+        # The node's UDP range, when the node runs on this machine. v1.4.87: from
+        # step 0, not toolkit_mode — that setting is about who may skip the login.
+        if [ "$SETUP_MODE" != "2" ]; then
             # v1.4.2: read the range the node actually listens on instead of
             # assuming its default. An operator who sets udp.ports to 10000:65000
             # previously ended up with 5000 ports open on the node but blocked by
@@ -1609,7 +1404,9 @@ else:
         ;;
 esac
 
-echo -e "  ${DIM}Node UI: http://$(python3 -c "import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.connect(('8.8.8.8',80)); print(s.getsockname()[0]); s.close()" 2>/dev/null || echo "YOUR_IP"):4449/ui  (local network only · TequilAPI on port 4050)${NC}"
+if [ "$SETUP_MODE" != "2" ]; then
+    echo -e "  ${DIM}NodeUI: http://$(python3 -c "import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.connect(('8.8.8.8',80)); print(s.getsockname()[0]); s.close()" 2>/dev/null || echo "YOUR_IP"):4449  (keep 4449 closed to the internet)${NC}"
+fi
 echo
     echo -e "  ${DIM}─────────────────────────────────────────────${NC}"
     echo -e "  ${GREEN}Firewall configuration done. Press Enter to continue...${NC}"
@@ -1617,11 +1414,8 @@ echo
 }
 
 # ============ STEP 11.5: OPEN REQUIRED FIREWALL PORTS ============
-if [ "$SETUP_MODE" = "3" ]; then
-    echo "Step 11.5: Skipping firewall configuration (lightweight backend mode)..."
-    echo -e "  ${DIM}Firewall rules are managed by the node machine itself. Skipped.${NC}"
-    echo
-else
+# S8 (v1.4.87): also without the web dashboard — the node's UDP range still has
+# to be open there, and the dashboard port serves the fleet master.
 echo "Step 11.5: Configuring firewall..."
 
 # ── Firewall detection ─────────────────────────────────────────────────────
@@ -1945,14 +1739,7 @@ _nft_persist() {
     done
 }
 
-# ── Root-aware sudo wrapper ────────────────────────────────────────────────
-_sudo() {
-    if [ "$(id -u)" = "0" ]; then
-        "$@"
-    else
-        _sudo "$@"
-    fi
-}
+# _sudo is defined at the top of this script (S1, v1.4.87).
 
 # ── Main port opener (auto-detects firewall) ───────────────────────────────
 _FW_TYPE=""
@@ -1986,109 +1773,70 @@ _open_range() {
 
 _apply_firewall_rules
 
-fi  # end Type 3 firewall skip
-
-# ============ STEP 12: UPDATE SYSTEMD SERVICE IF EXISTS ============
-_SERVICE_NAME="mysterium-toolkit"
-_SERVICE_FILE="/etc/systemd/system/${_SERVICE_NAME}.service"
-if [ -f "$_SERVICE_FILE" ]; then
-    echo "Step 12a: Updating systemd service to new directory..."
-    _VENV_PYTHON="$TOOLKIT_DIR/venv/bin/python"
-    _REAL_USER="${SUDO_USER:-${USER:-$(id -un)}}"
-    _REAL_HOME=$(getent passwd "$_REAL_USER" | cut -d: -f6)
-    mkdir -p "$TOOLKIT_DIR/logs"
-    chown -R "$_REAL_USER:" "$TOOLKIT_DIR/logs" 2>/dev/null || true
-    # Detect Mysterium node service name.
-    #
-    # Two things were wrong here. The list did not contain mysterium-node, which
-    # is what the official installer creates, so on a normal install no node
-    # service was found at all and the toolkit had no ordering dependency. And
-    # the name went into After= without its unit suffix, which systemd refuses
-    # outright: "Failed to add dependency on ..., ignoring: Invalid argument".
-    # Either way the toolkit could start before the node it monitors, silently.
-    _MYST_SVC=""
-    for _svc in mysterium-node myst mysterium; do
-        if systemctl is-enabled "$_svc" 2>/dev/null | grep -qE "enabled|static|disabled" || \
-           systemctl is-active "$_svc" 2>/dev/null | grep -qE "active|inactive"; then
-            _MYST_SVC="${_svc}.service"
-            break
-        fi
-    done
-    _AFTER_DEPS="network-online.target${_MYST_SVC:+ $_MYST_SVC}"
-    # v1.4.59: this unit carried an ExecStartPre that ran `pkill -9 -f` on the
-    # backend's path. pkill matches full command lines, and the `bash -c '…'`
-    # running that line contains the same path — so the pre-start SIGKILLed itself, systemd
-    # retried every 10 s and port 5000 never opened. v1.1.37 removed the line from
-    # update.sh only. Stray backends are already stopped in steps 0.5 and 1; the
-    # unit is now the one update.sh and start.sh write.
-    sudo tee "$_SERVICE_FILE" > /dev/null << UNIT_EOF
-[Unit]
-Description=Mysterium Node Monitoring Toolkit
-After=${_AFTER_DEPS}
-Wants=network-online.target
-StartLimitIntervalSec=0
-StartLimitBurst=0
-
-[Service]
-Type=simple
-User=$_REAL_USER
-WorkingDirectory=$TOOLKIT_DIR
-ExecStartPre=/bin/bash -c 'mkdir -p $TOOLKIT_DIR/logs && touch $TOOLKIT_DIR/logs/backend.log'
-ExecStart=$_VENV_PYTHON backend/app.py
-Restart=on-failure
-RestartSec=10
-StandardInput=null
-StandardOutput=journal
-StandardError=journal
-Environment=HOME=$_REAL_HOME
-
-[Install]
-WantedBy=multi-user.target
-UNIT_EOF
-    sudo systemctl daemon-reload
-    echo -e "  ${GREEN}✓ Systemd service updated → $TOOLKIT_DIR${NC}"
-    _restore_autostart
-
-    # Write sudoers.d for health fixes — always rewrite to ensure latest commands are included
-    _SUDOERS_FILE="/etc/sudoers.d/mysterium-toolkit"
-    sudo tee "$_SUDOERS_FILE" > /dev/null << SUDOERS_EOF
-# Mysterium Node Toolkit — passwordless sudo for health fixes only
-# Generated by setup.sh — do not edit manually, re-run setup.sh to update
-# Disable use_pty so sudo works from systemd timers and non-interactive shells (e.g. Parrot OS)
-Defaults:$_REAL_USER !use_pty
-#
-# v1.4.64: every root action of the dashboard goes through the toolkit helper,
-# a root-owned copy with a closed list of actions (see bin/toolkit-helper.sh).
-# The update scripts are the two other entries.
-$_REAL_USER ALL=(ALL) NOPASSWD: \
-  ${TOOLKIT_DIR}/update.sh, \
-  ${TOOLKIT_DIR}/bin/node_update.sh, \
-  /usr/local/lib/mysterium-toolkit/toolkit-helper
-SUDOERS_EOF
-    sudo chmod 440 "$_SUDOERS_FILE"
-    if sudo visudo -c -f "$_SUDOERS_FILE" >/dev/null 2>&1; then
-        echo -e "  ${GREEN}✓ Sudoers configured — health fixes and firewall scan work without password${NC}"
+# ============ STEP 12: SERVICE, HELPER, SUDOERS, AUTO-UPDATE ============
+# S4 (v1.4.87): always. These were written only when a unit already existed, so
+# a fresh install had no autostart, no sudoers (±20 failed sudo calls at every
+# start of the backend) and no auto-update timer. One definition for setup.sh,
+# update.sh and start.sh: bin/system_units.sh.
+. "$TOOLKIT_DIR/bin/system_units.sh"
+echo "Step 12: Service, privileged helper, sudoers and auto-update..."
+mkdir -p "$TOOLKIT_DIR/logs"
+if tk_has_systemd; then
+    tk_write_unit
+    if _sudo systemctl enable "$TK_SERVICE_NAME" >/dev/null 2>&1; then
+        echo -e "  ${GREEN}✓ Toolkit service installed — starts at every boot${NC}"
     else
-        sudo rm -f "$_SUDOERS_FILE"
-        echo -e "  ${YELLOW}⚠ Sudoers config failed — health fixes will require password${NC}"
+        echo -e "  ${YELLOW}⚠ Toolkit service written but could not be enabled${NC}"
     fi
+    tk_install_helper || true
+    tk_write_sudoers || true
+    tk_write_update_timer || true
+else
+    echo -e "  ${YELLOW}⚠ No systemd on this machine — no service, sudoers or auto-update timer.${NC}"
+    echo -e "  ${DIM}  Start the toolkit with ./start.sh and update it with ./update.sh.${NC}"
 fi
+echo
 
-# ============ STEP 12.1: PRIVILEGED HELPER (v1.4.60) ============
-# Every change the toolkit makes as root goes through this helper. sudo runs the
-# root-owned copy, never the file in this directory, which the toolkit user can
-# edit. See bin/toolkit-helper.sh.
-_HELPER_SRC="$TOOLKIT_DIR/bin/toolkit-helper.sh"
-_HELPER_DST="/usr/local/lib/mysterium-toolkit/toolkit-helper"
-if [ -f "$_HELPER_SRC" ]; then
-    if cmp -s "$_HELPER_SRC" "$_HELPER_DST" 2>/dev/null; then
-        echo -e "  ${DIM}  Privileged helper unchanged${NC}"
-    elif sudo install -d -o root -g root -m 0755 /usr/local/lib/mysterium-toolkit \
-         && sudo install -o root -g root -m 0755 "$_HELPER_SRC" "$_HELPER_DST"; then
-        echo -e "  ${GREEN}✓ Privileged helper installed → $_HELPER_DST${NC}"
-    else
-        echo -e "  ${YELLOW}⚠ Could not install the privileged helper — health fixes use the previous sudo route${NC}"
+# ============ STEP 12.2: SYSTEM SETTINGS FOR THE NODE ============
+# S3 (v1.4.87): setup called `system_health.py --health-fix --health-persist`,
+# which has no command line: it did nothing and setup printed "applied". This
+# runs what the dashboard's System Health → Fix All runs, through the helper
+# just installed: only subsystems that report a problem, nothing on a healthy
+# machine, never inside a container (the kernel is the host's).
+if [ "$SETUP_MODE" != "2" ] && tk_has_systemd; then
+    _IN_CONTAINER=false
+    if systemd-detect-virt --container --quiet 2>/dev/null \
+       || grep -qE "docker|lxc|kubepods|containerd" /proc/1/cgroup 2>/dev/null; then
+        _IN_CONTAINER=true
     fi
+    echo "Step 12.2: System settings for the node..."
+    if [ "$_IN_CONTAINER" = true ]; then
+        echo -e "  ${DIM}Container: kernel settings belong to the host — skipped.${NC}"
+    else
+        echo -e "  ${DIM}The same as System Health → Fix All in the dashboard: only what reports${NC}"
+        echo -e "  ${DIM}a problem is changed, and each change is kept across reboots.${NC}"
+        read -r -p "  Apply the recommended settings now? [Y/n]: " _opt </dev/tty || _opt=n
+        if [[ ! "$_opt" =~ ^[Nn] ]]; then
+            "$TOOLKIT_DIR/venv/bin/python" - << 'HEALTH_EOF'
+import sys
+sys.path.insert(0, 'scripts')
+import system_health as h
+fixed = h.fix_all()
+for sub in (fixed.get('subsystems') if isinstance(fixed, dict) else fixed) or []:
+    for a in (sub.get('actions') or []):
+        if a.get('skipped'):
+            continue
+        mark = '✓' if a.get('success', True) else '✗'
+        print(f"  {mark} {sub.get('name', '?')}: {a.get('action', '')}"
+              + (f" — {a['error']}" if a.get('error') else ''))
+h.persist_all()
+print("  Done. System Health in the dashboard shows the result.")
+HEALTH_EOF
+        else
+            echo -e "  ${DIM}Skipped — System Health in the dashboard shows what it would change.${NC}"
+        fi
+    fi
+    echo
 fi
 
 # ============ STEP 12.5: OPTIONAL FAIL2BAN ============
@@ -2251,49 +1999,89 @@ else
     echo -e "  ${DIM}  Skipped — dashboard stays reachable as configured.${NC}"
 fi
 
-# Fix permissions on logs/ — sudo install makes files root-owned
-if [ -d "$TOOLKIT_DIR/logs" ]; then
-    chown -R "$_REAL_USER:" "$TOOLKIT_DIR/logs" 2>/dev/null || true
+# ============ STEP 12.9: OWNERSHIP ============
+# S2 (v1.4.87): the whole install belongs to the user the service runs as.
+# Run with sudo, setup left databases, setup.json and the TLS key owned by root,
+# and the service could not open them.
+if [ "$(id -u)" = "0" ] && [ "$_REAL_USER" != "root" ]; then
+    chown -R "$_REAL_USER:" "$TOOLKIT_DIR" 2>/dev/null \
+        && echo -e "  ${GREEN}✓ Install owned by $_REAL_USER${NC}" \
+        || echo -e "  ${YELLOW}⚠ Could not hand the install to $_REAL_USER — run: sudo chown -R $_REAL_USER: $TOOLKIT_DIR${NC}"
 fi
-if [ -d "$TOOLKIT_DIR/config" ]; then
-    chown -R "$_REAL_USER:" "$TOOLKIT_DIR/config" 2>/dev/null || true
+chmod 600 "$TOOLKIT_DIR/config/setup.json" "$TOOLKIT_DIR/.env" 2>/dev/null || true
+
+# ============ STEP 13: START AND SHOW WHERE IT IS ============
+# S6, S12, T10 (v1.4.87): setup ends with the toolkit running, checked, and
+# the address it really serves on — scheme, port, LAN and Tailscale address.
+echo
+echo "Step 13: Starting the toolkit..."
+_CFG_SCHEME=$("$TOOLKIT_DIR/venv/bin/python" -c 'import json
+try:
+    d = json.load(open("config/setup.json"))
+except Exception:
+    d = {}
+print("https" if d.get("https_enabled") else "http", int(d.get("dashboard_port", 5000)),
+      d.get("dashboard_auth_method", ""))' 2>/dev/null)
+read -r _SCHEME _PORT _AUTH <<< "${_CFG_SCHEME:-http 5000 }"
+_RUNNING=false
+if tk_has_systemd; then
+    _pkill_toolkit "backend/app.py"
+    _sudo systemctl stop "$TK_SERVICE_NAME" 2>/dev/null || true
+    _sudo systemctl reset-failed "$TK_SERVICE_NAME" 2>/dev/null || true
+    _sudo systemctl start "$TK_SERVICE_NAME" 2>/dev/null || true
+    for _i in $(seq 1 30); do
+        sleep 1
+        ss -tln 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${_PORT}\$" && break
+    done
+    sleep 5
+    # Asked through _sudo: a non-root systemctl needs D-Bus, which minimal
+    # systems and containers may not run.
+    if _sudo systemctl is-active --quiet "$TK_SERVICE_NAME" \
+       && ss -tln 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${_PORT}\$"; then
+        _RUNNING=true
+        echo -e "  ${GREEN}✓ Toolkit running (service ${TK_SERVICE_NAME})${NC}"
+    else
+        echo -e "  ${RED}✗ The toolkit service did not stay up.${NC}"
+        echo -e "  ${DIM}    sudo journalctl -u ${TK_SERVICE_NAME} -n 30 --no-pager${NC}"
+    fi
+else
+    echo -e "  ${DIM}No systemd: start the toolkit with ./start.sh${NC}"
 fi
 
-# ============ STEP 13: OPEN MENU ============
-echo "Step 13: Opening menu..."
+_LAN_IP=$(ip -4 -o route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="src"){print $(i+1); exit}}')
+_TS_IP=$(command -v tailscale >/dev/null 2>&1 && tailscale ip -4 2>/dev/null | head -1)
 echo
 echo -e "  ${BOLD}╔══════════════════════════════════════════════════════════╗${NC}"
-echo -e "  ${BOLD}║  Setup complete — read before continuing                 ║${NC}"
+echo -e "  ${BOLD}║  Setup complete                                          ║${NC}"
 echo -e "  ${BOLD}╚══════════════════════════════════════════════════════════╝${NC}"
 echo
-echo -e "  ${GREEN}✓ Dashboard:${NC}  http://$(hostname -I | awk '{print $1}' 2>/dev/null || echo 'localhost'):${DASHBOARD_PORT:-5000}"
-echo -e "  ${GREEN}✓ Config:${NC}     $TOOLKIT_DIR/config/setup.json"
-echo
-echo -e "  ${CYAN}Key tips:${NC}"
-echo -e "  ${DIM}  • Option 8  — enable autostart so toolkit survives reboots${NC}"
-echo -e "  ${DIM}  • Option 9  — Security & Upgrades (fail2ban, Tailscale) — add security at any time${NC}"
-echo -e "  ${DIM}  • Option 4  — open the CLI dashboard (terminal UI)${NC}"
-echo -e "  ${DIM}  • Option 7  — maintenance, uninstall, cleanup old versions${NC}"
-if [ "$SETUP_MODE" = "2" ]; then
-echo
-echo -e "  ${YELLOW}Fleet master setup:${NC}"
-echo -e "  ${DIM}  • Edit config/nodes.json to add your remote nodes${NC}"
-echo -e "  ${DIM}  • Each node needs: id, label, url, toolkit_url, toolkit_api_key${NC}"
-echo -e "  ${DIM}  • The remote node's API key is in its config/setup.json${NC}"
-fi
 if [ "$SETUP_MODE" = "3" ]; then
-echo
-echo -e "  ${YELLOW}Lightweight backend:${NC}"
-echo -e "  ${DIM}  • This node serves /peer/data for the fleet master${NC}"
-echo -e "  ${DIM}  • Fleet master URL for this node: http://$(hostname -I | awk '{print $1}' 2>/dev/null || echo 'THIS_IP'):${DASHBOARD_PORT:-5000}${NC}"
-echo
-echo -e "  ${YELLOW}  ⚠ Autostart (option 6) — important order:${NC}"
-echo -e "  ${DIM}    1. First start the backend manually via option 1 or ./start.sh${NC}"
-echo -e "  ${DIM}    2. Only then activate autostart via option 6 in the menu${NC}"
-echo -e "  ${DIM}    Activating autostart before the backend runs will fail on this node type.${NC}"
+    echo -e "  ${CYAN}No web dashboard on this machine${NC} (no usable Node.js)."
+    echo -e "  ${DIM}  Terminal dashboard: ./start.sh → CLI dashboard${NC}"
+    echo -e "  ${DIM}  Add it to a fleet master with this address:${NC}"
 fi
+echo -e "  ${GREEN}Dashboard:${NC} ${_SCHEME}://localhost:${_PORT}   ${DIM}(on this machine)${NC}"
+[ -n "$_LAN_IP" ] && echo -e "  ${GREEN}           ${NC} ${_SCHEME}://${_LAN_IP}:${_PORT}   ${DIM}(local network)${NC}"
+[ -n "$_TS_IP" ]  && echo -e "  ${GREEN}           ${NC} ${_SCHEME}://${_TS_IP}:${_PORT}   ${DIM}(Tailscale)${NC}"
+case "$_AUTH" in
+    apikey)   echo -e "  ${GREEN}Login:${NC}     your toolkit API key — config/setup.json → dashboard_api_key" ;;
+    userpass) echo -e "  ${GREEN}Login:${NC}     admin and the password shown during setup" ;;
+esac
+[ "$_SCHEME" = "https" ] && echo -e "  ${DIM}  Self-signed certificate: the browser warns once — accept it.${NC}"
+if [ "$SETUP_MODE" = "2" ]; then
+    echo -e "  ${CYAN}Next:${NC} open the dashboard and add your nodes with ⊕ Add Node."
+    echo -e "  ${DIM}  On each node machine: install the toolkit there, then use its address${NC}"
+    echo -e "  ${DIM}  and its toolkit API key here.${NC}"
+fi
+echo -e "  ${DIM}  Reach it from outside your network through Tailscale or a VPN —${NC}"
+echo -e "  ${DIM}  do not forward port ${_PORT} on your router.${NC}"
+echo -e "  ${DIM}  ./start.sh opens the menu: status, CLI dashboard, security, maintenance.${NC}"
 echo
-read -p "  Press Enter to open the dashboard menu..." _setup_done
+read -r -p "  Press Enter to open the menu (Ctrl-C to leave)... " _setup_done </dev/tty || exit 0
 echo
-"$TOOLKIT_DIR/bin/start.sh"
-
+# The menu runs as the install's owner: anything it starts or writes must not
+# be owned by root (S2).
+if [ "$(id -u)" = "0" ] && [ "$_REAL_USER" != "root" ] && command -v runuser >/dev/null 2>&1; then
+    exec runuser -u "$_REAL_USER" -- env HOME="$_REAL_HOME" "$TOOLKIT_DIR/bin/start.sh"
+fi
+exec "$TOOLKIT_DIR/bin/start.sh"

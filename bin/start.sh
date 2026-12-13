@@ -213,7 +213,11 @@ start_backend() {
     fi
 
     echo -n "  Starting backend..."
-    nohup "$PYTHON_BIN" backend/app.py > "$BACKEND_LOG" 2>&1 &
+    # v1.4.87: the backend writes backend.log itself; its console output went
+    # into the same file as well (every line twice, and the redirect truncated
+    # the file the rotating handler was writing). Console output — start-up
+    # errors included — goes to its own file.
+    nohup "$PYTHON_BIN" backend/app.py > "$TOOLKIT_DIR/logs/backend.console.log" 2>&1 &
     local pid=$!
     echo "$pid" > "$BACKEND_PID_FILE"
 
@@ -225,7 +229,7 @@ start_backend() {
         echo -e "    Network: ${DASHBOARD_URL_NETWORK}"
         return 0
     else
-        echo -e " ${RED}✗ Failed to start. Check: tail -f $BACKEND_LOG${NC}"
+        echo -e " ${RED}✗ Failed to start. Check: tail -20 $TOOLKIT_DIR/logs/backend.console.log${NC}"
         rm -f "$BACKEND_PID_FILE"
         return 1
     fi
@@ -692,42 +696,11 @@ _action_autostart() {
                 _REAL_HOME=$(getent passwd "$_REAL_USER" | cut -d: -f6)
                 mkdir -p "$TOOLKIT_DIR/logs"
                 chown -R "$_REAL_USER:" "$TOOLKIT_DIR/logs" 2>/dev/null || true
-                _MYST_SVC=""
-                for _svc in mysterium-node myst mysterium mysterium-node.service; do
-                    if systemctl list-units --all --no-legend 2>/dev/null | grep -q "^.*${_svc}"; then
-                        _MYST_SVC="$_svc"; break
-                    fi
-                done
-                if [ -n "$_MYST_SVC" ]; then
-                    _AFTER_DEPS="network-online.target $_MYST_SVC"
-                    echo -e "  ${DIM}  Detected Mysterium service: $_MYST_SVC — toolkit will start after it${NC}"
-                else
-                    _AFTER_DEPS="network-online.target"
-                    echo -e "  ${DIM}  Mysterium node service not detected — using network-only dependency${NC}"
-                fi
-                $SUDO tee "$_SERVICE_FILE" > /dev/null << UNIT_EOF
-[Unit]
-Description=Mysterium Node Monitoring Toolkit
-After=${_AFTER_DEPS}
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=$_REAL_USER
-WorkingDirectory=$TOOLKIT_DIR
-ExecStartPre=/bin/bash -c 'mkdir -p $TOOLKIT_DIR/logs && touch $TOOLKIT_DIR/logs/backend.log'
-ExecStart=$_VENV_PYTHON backend/app.py
-Restart=on-failure
-RestartSec=10
-StartLimitIntervalSec=0
-StandardInput=null
-StandardOutput=append:$TOOLKIT_DIR/logs/backend.log
-StandardError=append:$TOOLKIT_DIR/logs/backend.log
-Environment=HOME=$_REAL_HOME
-
-[Install]
-WantedBy=multi-user.target
-UNIT_EOF
+                # S15 (v1.4.87): the same unit setup.sh and update.sh write. This
+                # copy appended stdout to backend.log while the backend writes that
+                # file itself, so every line was logged twice.
+                . "$TOOLKIT_DIR/bin/system_units.sh"
+                tk_write_unit
                 $SUDO systemctl daemon-reload
                 $SUDO systemctl enable "$_SERVICE_NAME"
                 echo -e "  ${GREEN}✓ Autostart enabled — toolkit starts at every boot${NC}"

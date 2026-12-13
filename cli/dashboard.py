@@ -14,9 +14,6 @@ Usage:
 import argparse
 import curses
 import textwrap
-import json
-import os
-import signal
 import sys
 import time
 from datetime import datetime
@@ -28,13 +25,6 @@ try:
 except ImportError:
     print("Error: 'requests' package required. Run from toolkit venv or: pip install requests")
     sys.exit(1)
-
-# Try importing psutil for local resource display when backend is unreachable
-try:
-    import psutil
-    HAS_PSUTIL = True
-except ImportError:
-    HAS_PSUTIL = False
 
 _VERSION_FILE = Path(__file__).parent.parent / 'VERSION'
 VERSION = _VERSION_FILE.read_text().strip() if _VERSION_FILE.exists() else 'unknown'
@@ -214,37 +204,6 @@ CLI_THEMES = {
 CLI_THEME_ORDER = ['emerald', 'cyber', 'sunset', 'violet', 'crimson', 'matrix', 'phosphor', 'ghost', 'midnight', 'military']
 
 
-def load_config():
-    """Load backend URL from .env or config/setup.json if available"""
-    toolkit_dir = Path(__file__).resolve().parent.parent
-    port = 5000
-
-    # Try .env
-    env_file = toolkit_dir / '.env'
-    if env_file.exists():
-        for line in env_file.read_text().splitlines():
-            if line.startswith('DASHBOARD_PORT='):
-                try:
-                    port = int(line.split('=', 1)[1].strip())
-                except ValueError:
-                    pass
-
-    # Try config/setup.json
-    config_file = toolkit_dir / 'config' / 'setup.json'
-    if config_file.exists():
-        try:
-            cfg = json.loads(config_file.read_text())
-            port = cfg.get('dashboard_port', port)
-        except (json.JSONDecodeError, KeyError) as e:
-            # A corrupt setup.json silently sent the CLI to the default port,
-            # where it found nothing and reported the dashboard as unreachable.
-            # curses has not started yet here, so stderr is safe to write to.
-            print(f'Warning: could not read {config_file} ({e}) — '
-                  f'falling back to port {port}', file=sys.stderr)
-
-    return port
-
-
 def format_size(mb):
     """Format MB value to human-readable string, scaling to TiB"""
     if mb >= 1024 * 1024: return f"{mb / 1024 / 1024:.2f} TiB"
@@ -278,23 +237,6 @@ def format_speed(mbps):
     if Bps >= 1024:
         return f"{Bps / 1024:.1f} KB/s"
     return f"{Bps:.0f} B/s"
-
-
-def format_speed_short(mbps):
-    """Short speed format"""
-    if mbps <= 0:
-        return "0 B/s"
-    Bps = mbps * 1024 * 1024
-    if mbps >= 1:
-        return f"{mbps:.2f} MB/s"
-    if Bps >= 1024:
-        return f"{Bps / 1024:.1f} KB/s"
-    return f"{Bps:.0f} B/s"
-
-
-def format_myst(val):
-    """Format MYST value"""
-    return f"{float(val):.4f}" if val else "0.0000"
 
 
 def short_addr(addr):
@@ -1504,7 +1446,7 @@ class CLIDashboard:
                 if sel and self._config_editing:
                     edit_str = f'  → editing: {self._config_edit_buf}_'
                     self._safe_addstr(stdscr, y, px + 2 + len(line[:inner_w // 2]),
-                                      edit_str[:inner_w // 2], CYAN | BOLD)
+                                      edit_str[:inner_w // 2], ACCENT | BOLD)
                 y += 1
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -1562,10 +1504,12 @@ class CLIDashboard:
             self._safe_addstr(stdscr, y, C2, 'Clients:', DIM)
             cc = GREEN if connected > 0 else WHITE
             self._safe_addstr(stdscr, y, C2 + 9, str(connected), cc | BOLD)
+            # Clients are consumer wallets (v1.4.87); one can hold several sessions.
+            _cx = C2 + 9 + len(str(connected))
             if active_sessions > connected:
-                self._safe_addstr(stdscr, y, C2 + 11, f' · {active_sessions} sessions', DIM)
+                self._safe_addstr(stdscr, y, _cx, f' · {active_sessions} sessions', DIM)
             else:
-                self._safe_addstr(stdscr, y, C2 + 11, f' peak {peak}', DIM)
+                self._safe_addstr(stdscr, y, _cx, f' · peak {peak}', DIM)
             y += 1
 
         if svc.get('total', 0) > 0 and y < ymax:

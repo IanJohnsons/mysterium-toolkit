@@ -9,7 +9,6 @@ import os
 import sys
 import json
 import time
-import secrets
 import requests
 import base64
 import subprocess
@@ -257,43 +256,60 @@ def _run_wizard_steps() -> bool:
     _setup_mode_map = {'1': 'full', '2': 'fleet_master', '3': 'lightweight'}
     _setup_mode = _setup_mode_map.get(_setup_mode_env, 'full')
 
-    print_info("This wizard connects the dashboard to your Mysterium node.")
+    # v1.4.87: setup.sh has already settled where the node is — on this machine
+    # (modes 1 and 3) or nowhere (mode 2, a toolkit that only watches other
+    # nodes). The old "where is your node" question here was the third time the
+    # role was asked, and its "another machine" answer ran a remote-TequilAPI
+    # mode that needed port 4050 open to the LAN.
+    if _setup_mode == 'fleet_master':
+        return _run_easy_wizard(local_node=False)
+    return _run_easy_wizard(local_node=True)
+
+
+def _check_registration(host: str, port: int, username: str, password: str) -> str:
+    """The node identity's registration status ('Registered', 'Unregistered',
+    'InProgress', ...) or '' when it cannot be read. v1.4.87: setup used to end
+    with a node that was installed but never onboarded, and nothing said so."""
+    try:
+        r = requests.post(f"http://{host}:{port}/auth/authenticate",
+                          json={"username": username, "password": password}, timeout=5)
+        if r.status_code != 200:
+            return ''
+        hdr = {"Authorization": f"Bearer {r.json().get('token', '')}"}
+        ids = requests.get(f"http://{host}:{port}/identities", headers=hdr, timeout=5)
+        lst = (ids.json() or {}).get('identities') or [] if ids.status_code == 200 else []
+        if not lst:
+            return ''
+        ident = lst[0].get('id', '')
+        reg = requests.get(f"http://{host}:{port}/identities/{ident}", headers=hdr, timeout=5)
+        if reg.status_code == 200:
+            return reg.json().get('registration_status', '') or ''
+    except Exception:
+        pass
+    return ''
+
+
+def _run_easy_wizard(local_node: bool = True) -> bool:
+    """The setup questions. local_node=False: this toolkit only watches other nodes
+    (setup.sh choice 2) — no node connection to ask for."""
+    print_header("Setup")
+    config = {'local_node': local_node}
+
+    if not local_node:
+        print_info("No node on this machine: the dashboard starts in the fleet view,")
+        print_info("where you add the toolkits on your node machines with ⊕ Add Node.")
+        config.update({'node_host': 'localhost', 'node_port': 4050,
+                       'node_username': 'myst', 'node_password': ''})
+        return _ask_dashboard_and_save(config)
+
+    print_info("Looking for the node on this machine...")
     print_info("")
-
-    # ============ MODE SELECTION ============
-    print_info("Where is your Mysterium node running?")
-    print_info("")
-    mode = input_choice(
-        "Select your setup:",
-        [
-            "On this machine  — auto-detect everything (recommended for most users)",
-            "On another machine  — enter IP address manually (LAN / VPS)",
-            "Fleet setup  — I have multiple nodes to monitor",
-        ]
-    )
-
-    if mode.startswith("On this machine"):
-        return _run_easy_wizard()
-    elif mode.startswith("Fleet"):
-        return _run_fleet_wizard()
-    else:
-        return _run_advanced_wizard()
-
-
-def _run_easy_wizard() -> bool:
-    """Easy mode — minimal questions. Node must be on localhost."""
-    print_header("Easy Setup")
-    print_info("Auto-detecting your node configuration...")
-    print_info("")
-
-    config = {}
 
     # Try common ports in order
     node_host = 'localhost'
     found_port = None
     found_version = None
 
-    import base64
     for port in [4050, 4449]:
         try:
             import requests as _req
@@ -317,72 +333,90 @@ def _run_easy_wizard() -> bool:
             config['docker_mode'] = True
             config['docker_container'] = _docker_name
     else:
-        print_warning("Node not found on localhost. Is it running?")
-        print_info("  Bare metal / LXC:  sudo systemctl status mysterium-node")
-        print_info("  Bare metal / LXC:  sudo systemctl start mysterium-node")
-        print_info("  Docker:            docker ps | grep myst")
-        print_info("  Docker start:      docker start myst")
-        print_info("  Docker (no port):  restart with -p 4449:4449 to expose TequilAPI")
+        print_warning("The node on this machine does not answer on port 4050.")
+        print_info("  Installed as a package:  sudo systemctl start mysterium-node")
+        print_info("  Installed with Docker:   sudo docker start myst")
         print_info("")
-        retry = input_choice("Try again or switch to Custom mode?",
-                             ["Switch to Custom mode", "Exit setup"])
-        if retry.startswith("Switch"):
-            return _run_advanced_wizard()
-        return False
+        retry = input_choice("What now?", ["Check again", "Exit setup"])
+        if retry.startswith("Check"):
+            return False   # setup_wizard() runs the steps again
+        sys.exit(1)
 
-    # Ask just the node password
+    # The node password. T12 (v1.4.87): three different secrets are in play and
+    # two of them were both called "API key". Name each one.
     print_info("")
-    print_info(f"Your node's TequilAPI is on port {found_port}.")
+    print_info("The toolkit reads your node with the NodeUI password — the password")
+    print_info("you chose in NodeUI's onboarding (http://<this machine>:4449).")
+    print_info("It is not the MMN API key from mystnodes.com; that one is entered in")
+    print_info("NodeUI itself and the toolkit never needs it.")
     if _is_docker:
-        print_info(f"Docker container detected: {_docker_name}")
-        print_info("Enter the password you set during Node UI onboarding (http://localhost:4449/ui).")
-        print_info("This is NOT 'mystberry' — Docker nodes always have a password set during first-time setup.")
-    else:
-        print_info("Enter the password you set in the Node UI (http://localhost:4449).")
-        print_info("If you never set one, try leaving it blank.")
+        print_info(f"Docker container: {_docker_name}")
     print_info("")
-
-    password = input_text("Node UI password (press Enter if none)", "")
     username = "myst"
-
-    # Test auth
-    success, msg = test_tequilapi_connection(node_host, found_port, username, password)
-    if success:
-        print_success(msg)
-    else:
-        print_warning(f"Auth check: {msg}")
-        print_info("Continuing anyway — you can update the password later in config/setup.json")
+    while True:
+        password = input_text("NodeUI password", "")
+        success, msg = test_tequilapi_connection(node_host, found_port, username, password)
+        if success:
+            print_success(msg)
+            break
+        print_warning(f"Login to the node failed: {msg}")
+        again = input_choice("What now?", ["Enter the password again",
+                                           "Continue without a working login (fix it later in config/setup.json)"])
+        if not again.startswith("Enter"):
+            break
 
     config['node_username'] = username
     config['node_password'] = password
 
-    # Dashboard authentication — easy mode: API Key or admin + password
+    # N17 (v1.4.87): a node that is installed but not onboarded earns nothing.
+    if success:
+        while True:
+            reg = _check_registration(node_host, found_port, username, password)
+            if reg == 'Registered':
+                print_success("Node identity is registered.")
+                break
+            print_warning(f"Node identity registration: {reg or 'unknown'}.")
+            print_info("Finish the onboarding in NodeUI (http://<this machine>:4449):")
+            print_info("accept the terms, set the password, claim the node on mystnodes.com")
+            print_info("with your MMN API key and set your payout wallet. Registration can")
+            print_info("take a few minutes after that.")
+            again = input_choice("What now?", ["Check again", "Continue — I will finish it later"])
+            if not again.startswith("Check"):
+                break
+
+    return _ask_dashboard_and_save(config)
+
+
+def _ask_dashboard_and_save(config: dict) -> bool:
+    """The questions about the dashboard itself, then save. Shared by both modes."""
+
+    # Dashboard authentication
     print_info("")
     print_info("=" * 60)
-    print_info("DASHBOARD AUTHENTICATION")
+    print_info("DASHBOARD LOGIN")
     print_info("=" * 60)
     print_info("")
-    print_info("How do you want to log in to the dashboard?")
+    print_info("How do you want to log in to this dashboard?")
     print_info("")
-    print_info("  1. API Key  — paste a secret key in the login screen")
-    print_info("               Best for remote / mobile access.")
+    print_info("  1. Toolkit API key  — a long secret you paste in the login screen.")
+    print_info("     A fleet master also uses it to read this toolkit.")
+    print_info("     (Not the MMN API key from mystnodes.com.)")
     print_info("")
-    print_info("  2. Admin + Password  — classic username/password login")
-    print_info("               Username is always: admin")
+    print_info("  2. Admin + password — username is always: admin")
     print_info("")
 
     import secrets as _secrets
     auth_choice = input_choice(
-        "Authentication method:",
+        "Login method:",
         [
-            "API Key (recommended — copy/paste, no typos)",
-            "Admin + Password (username: admin)"
+            "Toolkit API key (recommended — copy/paste, no typos)",
+            "Admin + password (username: admin)"
         ]
     )
 
-    if auth_choice.startswith("API Key"):
+    if auth_choice.startswith("Toolkit API key"):
         api_key_input = input_text(
-            "Enter a secret API key (leave blank to auto-generate)", ""
+            "Toolkit API key (leave blank to generate one)", ""
         )
         if not api_key_input:
             api_key_input = _secrets.token_urlsafe(32)
@@ -392,10 +426,10 @@ def _run_easy_wizard() -> bool:
 
         print_info("")
         print_info("=" * 60)
-        print_info("  IMPORTANT — SAVE YOUR API KEY")
+        print_info("  IMPORTANT — SAVE YOUR TOOLKIT API KEY")
         print_info("=" * 60)
         print_info("")
-        print_success(f"  API Key: {api_key_input}")
+        print_success(f"  Toolkit API key: {api_key_input}")
         print_info("")
         print_info("  Login screen: paste this key exactly — do NOT type it.")
         print_info("  Store it in a password manager or secure note now.")
@@ -517,11 +551,12 @@ def _run_easy_wizard() -> bool:
             print_warning("Key too short — skipped. Add it later in config/setup.json.")
 
     # Pi detection — auto set log level to WARNING to reduce SD card writes
-    import os as _os_pi
     _is_pi = False
     try:
         with open('/proc/cpuinfo') as _f:
-            _is_pi = 'Raspberry Pi' in _f.read() or 'BCM' in _f.read()
+            # One read: a second _f.read() returns '' and never matched 'BCM'.
+            _cpuinfo = _f.read()
+        _is_pi = 'Raspberry Pi' in _cpuinfo or 'BCM' in _cpuinfo
     except Exception:
         pass
     if not _is_pi:
@@ -547,383 +582,30 @@ def _run_easy_wizard() -> bool:
 
 
 
-def _run_fleet_wizard() -> bool:
-    """Fleet setup wizard — guides through Type 2 (fleet master) or Type 3 (lightweight backend)."""
-    print_header("Fleet Setup")
-
-    print_info("Fleet mode lets you monitor multiple Mysterium nodes from one central dashboard.")
-    print_info("")
-    fleet_type = input_choice(
-        "What is this machine?",
-        [
-            "Fleet master  — central dashboard, monitors all nodes (Type 2)",
-            "Remote node   — backend only, no UI, monitored by a fleet master (Type 3)",
-        ]
-    )
-
-    if fleet_type.startswith("Fleet master"):
-        print_info("")
-        print_info("Fleet master setup:")
-        print_info("  1. This machine runs the central dashboard")
-        print_info("  2. Each remote node runs a Type 3 lightweight backend")
-        print_info("  3. You connect them via config/nodes.json")
-        print_info("")
-        print_info("First, let's configure the local node connection on this machine.")
-        print_info("Then we will set up the nodes.json for your remote nodes.")
-        print_info("")
-        input("  Press Enter to continue to the connection wizard...")
-        # Run standard advanced wizard for the local connection
-        result = _run_advanced_wizard()
-        if not result:
-            return False
-        # Now guide through nodes.json
-        print_header("Fleet Nodes Configuration")
-        print_info("Now add your remote nodes to config/nodes.json.")
-        print_info("")
-        print_info("For each remote node you need:")
-        print_info("  - IP address of the remote machine")
-        print_info("  - API key from that node's config/setup.json (dashboard_api_key)")
-        print_info("")
-        print_info("Example nodes.json entry:")
-        print_info("""  {
-    "nodes": [
-      {
-        "id": "node1",
-        "label": "My VPS Node",
-        "url": "http://NODE_IP:4050",
-        "toolkit_url": "http://NODE_IP:5000",
-        "toolkit_api_key": "API_KEY_FROM_REMOTE_CONFIG"
-      },
-      {
-        "id": "node2",
-        "label": "Node reached over TLS",
-        "url": "http://NODE_IP:4050",
-        "toolkit_url": "https://NODE_IP:5000",
-        "toolkit_api_key": "API_KEY_FROM_REMOTE_CONFIG",
-        "tls_cert": "config/tls/peers/node2.pem"
-      }
-    ]
-  }""")
-        print_info("")
-        print_info("TLS is optional. When a node serves https, copy its")
-        print_info("config/tls/cert.pem to this machine and point tls_cert at it —")
-        print_info("toolkit certificates are self-signed, so they have to be pinned.")
-        print_info("A fleet may mix http and https nodes.")
-        print_info("")
-        print_info("The remote node's API key is in:  config/setup.json → dashboard_api_key")
-        print_info("Hot-reload: edit nodes.json while running — changes apply within 30s.")
-        print_info("")
-        print_info("Use the ⊕ Add Node button in the fleet header to add nodes via the dashboard UI.")
-        print_info("No manual nodes.json editing needed if you use the dashboard.")
-        print_info("")
-        input("  Press Enter to finish setup...")
-        return True
-
-    else:
-        # Type 3 — lightweight backend
-        print_info("")
-        print_info("Lightweight backend setup:")
-        print_info("  This machine runs a backend only — no browser UI, no Node.js needed.")
-        print_info("  The fleet master will connect to this machine via the API.")
-        print_info("")
-        print_info("After setup, give the fleet master this address:")
-
-        import socket as _sock3
-        try:
-            _s3 = _sock3.socket(_sock3.AF_INET, _sock3.SOCK_DGRAM)
-            _s3.connect(('8.8.8.8', 80))
-            _this_ip = _s3.getsockname()[0]
-            _s3.close()
-        except Exception:
-            _this_ip = 'THIS_IP'
-
-        print_info(f"  Toolkit URL:  http://{_this_ip}:5000")
-        print_info("  API key:      found in config/setup.json → dashboard_api_key after setup")
-        print_info("")
-        print_info("Make sure port 5000 is reachable from the fleet master machine.")
-        print_info("")
-        input("  Press Enter to continue to the connection wizard...")
-        return _run_advanced_wizard()
-
-
-def _run_advanced_wizard() -> bool:
-    """Full advanced wizard — same as original, all options."""
-    print_header("Custom Setup")
-
-    print_info("Configure all connection options manually.")
-    print_info("")
-
-    config = {}
-
-    # ============ STEP 1: Node Location ============
-    print_header("Step 1: Where is your Mysterium Node?")
-
-    node_location = input_choice(
-        "Is your node running on:",
-        [
-            "This computer (localhost)",
-            "Another computer on my network (LAN)",
-            "A remote server (VPS/Cloud)"
-        ]
-    )
-
-    if node_location == "This computer (localhost)":
-        config['node_host'] = 'localhost'
-        print_success("Node host set to: localhost")
-    elif node_location == "Another computer on my network (LAN)":
-        config['node_host'] = input_text("Enter your node's IP address on your network", "YOUR_NODE_IP")
-        print_success(f"Node host set to: {config['node_host']}")
-    else:
-        config['node_host'] = input_text("Enter your node's IP or domain", "")
-        print_success(f"Node host set to: {config['node_host']}")
-
-    # ============ STEP 1b: Docker Detection ============
-    docker_detected = False
-    docker_port = None
-    docker_name = None
-    if config['node_host'] in ('localhost', '127.0.0.1', '::1'):
-        docker_detected, docker_port, docker_name = detect_docker_myst()
-        if docker_detected:
-            print()
-            print_success(f"Docker container detected: {docker_name}")
-            if docker_port:
-                print_success(f"  Mapped TequilAPI port: {docker_port}")
-                print_info("  We'll use this port automatically.")
-            else:
-                print_warning("  Container found but port mapping not detected.")
-                print_info("  Make sure you exposed port 4449 with: docker run -p 4449:4449 ...")
-            config['docker_mode'] = True
-            config['docker_container'] = docker_name
-            print()
-
-    # ============ STEP 2: Node API Port ============
-    print_header("Step 2: TequilAPI Port")
-
-    if docker_detected and docker_port:
-        print_info(f"Auto-detected Docker port: {docker_port}")
-        use_detected = input_text(f"Use detected port {docker_port}? (y/n)", "y")
-        if use_detected.lower() in ('y', 'yes', ''):
-            config['node_port'] = docker_port
-        else:
-            config['node_port'] = input_port("Enter TequilAPI port number", str(docker_port))
-    else:
-        print_info("Your Mysterium Node exposes an API called TequilAPI on a specific port.")
-        if docker_detected:
-            print_info("Docker container found — common ports: 4449 (default Docker), 4050 (bare metal)")
-        else:
-            print_info("Default port is 4050 (bare metal/LXC) or 4449 (Docker container)")
-        print_warning("PORT is a NUMBER, not an API key string!")
-        print_info("Examples: 4050 (bare metal), 4449 (Docker)")
-        print()
-
-        default_port = "4050"  # TequilAPI default for bare metal installs
-        config['node_port'] = input_port("Enter TequilAPI port number", default_port)
-    print_success(f"TequilAPI port set to: {config['node_port']}")
-
-    # ============ STEP 3: Node Authentication ============
-    print_header("Step 3: TequilAPI Authentication")
-
-    print_info("TequilAPI Authentication — this is your Node UI password.")
-    print_info("")
-    print_info("Where to find your password:")
-    print_info("  Open http://localhost:4449/ui in your browser.")
-    print_info("  The password was shown ONCE when you first set up your node.")
-    print_info("  It looks like: xK9#mP2$vL7@nQ4w  (random, unique per install)")
-    print_info("")
-    print_info("  NOT 'mystberry' — that is an old default that newer nodes no longer use.")
-    print_info("  If you forgot your password, reset it with:")
-    print_info("    sudo myst account --config-dir=/etc/mysterium-node reset-password")
-    print_info("")
-    print_info("The username is always: myst")
-
-    config['node_username'] = input_text("TequilAPI username", "myst")
-    config['node_password'] = input_text("TequilAPI password (your Node UI password)", "")
-    if not config['node_password']:
-        print_warning("Empty password — connection test may fail. Check your Node UI password.")
-
-    # ============ STEP 4: Test Node Connection ============
-    print_header("Step 4: Testing Node Connection")
-
-    print_info(f"Testing connection to {config['node_host']}:{config['node_port']}...\n")
-
-    success, message = test_tequilapi_connection(
-        config['node_host'],
-        config['node_port'],
-        config['node_username'],
-        config['node_password']
-    )
-
-    if success:
-        print_success(message)
-    else:
-        print_error(message)
-        print_warning("Connection failed. Please check:")
-        print_warning("  1. Is Mysterium Node running?")
-        print_warning("  2. Is the host/port correct?")
-        print_warning("  3. Is the username/password correct?")
-        print_warning("  4. LAN/VPS: check firewall allows port 4050 (bare metal) or 4449 (Docker)")
-        print_warning("  5. Docker: make sure the container was started with -p 4449:4449 or -p 4050:4050")
-
-        retry = input_choice(
-            "Try different settings?",
-            ["Yes, let me try again", "No, continue anyway"]
-        )
-
-        if retry == "Yes, let me try again":
-            return False  # Signal to restart
-
-    # ============ STEP 5: Dashboard Server Port ============
-    print_header("Step 5: Dashboard API Server Port")
-
-    print_info("The dashboard backend will run on this port on your computer.")
-    print_info("Default is 5000. Only change this if port 5000 is already in use.")
-    # Always ask fresh — never inherit from previous install to avoid stale ports
-    config['dashboard_port'] = input_port("Dashboard API port", "5000")
-    print_success(f"Dashboard API port set to: {config['dashboard_port']}")
-
-    # ============ STEP 5.5: Timezone ============
-    print_header("Step 5.5: Timezone")
-
-    # Detect system timezone as default
-    import subprocess as _sp, os as _os
-    _sys_tz = 'UTC'
+def _public_ipv4() -> str:
+    """The first public IPv4 address on this machine's interfaces, or ''.
+    Private, loopback, link-local, CGNAT (Tailscale) and the node's own tunnels
+    do not count — the same rule setup.sh uses for its TLS suggestion."""
+    import ipaddress
+    import subprocess as _sp
     try:
-        _sys_tz = _sp.check_output(['timedatectl', 'show', '--property=Timezone', '--value'],
-                                    text=True, stderr=_sp.DEVNULL).strip() or 'UTC'
+        out = _sp.check_output(['ip', '-4', '-o', 'addr', 'show'], text=True,
+                               stderr=_sp.DEVNULL, timeout=5)
     except Exception:
+        return ''
+    cgnat = ipaddress.ip_network('100.64.0.0/10')
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 4 or parts[1].startswith(('lo', 'myst')):
+            continue
         try:
-            _sys_tz = _os.readlink('/etc/localtime').split('zoneinfo/')[-1]
-        except Exception:
-            _sys_tz = 'UTC'
-
-    print_info("Used for daily/monthly resets — earnings and traffic 'today' tracking.")
-    print_info(f"Detected system timezone: {_sys_tz}")
-    print_info("Examples: UTC, Europe/Brussels, Europe/Amsterdam, America/New_York")
-    print_info("Full list: https://en.wikipedia.org/wiki/List_of_tz_database_time_zones")
-    print_info("")
-
-    _tz_input = input(f"  Timezone [{_sys_tz}]: ").strip() or _sys_tz
-
-    # Validate
-    try:
-        from zoneinfo import ZoneInfo
-        ZoneInfo(_tz_input)
-        config['timezone'] = _tz_input
-        print_success(f"Timezone set to: {_tz_input}")
-    except Exception:
-        print_warning(f"Unknown timezone '{_tz_input}' — falling back to UTC")
-        config['timezone'] = 'UTC'
-
-    # ============ STEP 6: Dashboard Authentication ============
-    print_header("Step 6: Dashboard API Authentication")
-
-    print_info("These are separate credentials for protecting your dashboard.")
-    print_info("Choose how you want to authenticate:")
-
-    auth_method = input_choice(
-        "Authentication method:",
-        [
-            "API Key (Bearer token) - Recommended",
-            "Username & Password (Basic auth)",
-            "No auth (local network only, NOT RECOMMENDED)"
-        ]
-    )
-
-    if "API Key" in auth_method:
-        api_key_val = input_text(
-            "Create a secret API key (leave blank to auto-generate)", ""
-        )
-        if not api_key_val:
-            api_key_val = secrets.token_urlsafe(32)
-        config['dashboard_api_key']     = api_key_val
-        config['dashboard_auth_method'] = 'apikey'
-
-        print_info("")
-        print_info("=" * 60)
-        print_info("  IMPORTANT — SAVE YOUR API KEY")
-        print_info("=" * 60)
-        print_info("")
-        print_success(f"  API Key : {api_key_val}")
-        print_info("")
-        print_info("  COPY/PASTE this key in the login screen — never type it.")
-        print_info("  Typing causes typos (i vs l, 5 vs 2, 0 vs O, etc).")
-        print_info("  Store it in a password manager or secure note now.")
-        print_info("  Find it later in: .env  and  config/setup.json")
-        print_info("=" * 60)
-        print_info("")
-        input("  Press Enter to continue...")
-
-    elif "Username" in auth_method:
-        config['dashboard_username'] = input_text("Dashboard username", "admin")
-        _plain_pw = input_text("Dashboard password (choose a strong one!)", "")
-        if not _plain_pw:
-            print_warning("Empty password is insecure! Consider re-running setup.")
-        # v1.4.6: store a salted scrypt hash rather than the password itself. It used
-        # to sit in plain text in setup.json and .env, which means a backup or a
-        # support paste carried the credential. The hash cannot be turned back into
-        # the password, so the note below no longer promises it can be looked up.
-        config['dashboard_password'] = _hash_dashboard_password(_plain_pw) if _plain_pw else ''
-        config['dashboard_auth_method'] = 'userpass'
-
-        print_info("")
-        print_info("=" * 60)
-        print_info("  IMPORTANT — SAVE YOUR CREDENTIALS NOW")
-        print_info("=" * 60)
-        print_info("")
-        print_success(f"  Username : {config['dashboard_username']}")
-        print_success(f"  Password : {_plain_pw}")
-        print_info("")
-        print_info("  The login screen asks for these credentials.")
-        print_info("  The password is stored as a salted hash, so it cannot be read")
-        print_info("  back from the config later. Write it down now; if you lose it,")
-        print_info("  re-run setup to set a new one.")
-        print_info("=" * 60)
-        print_info("")
-        input("  Press Enter to continue...")
-
-    else:
-        print_warning("No authentication enabled - only accessible from localhost!")
-        config['dashboard_allow_no_auth'] = 'true'
-        config['dashboard_auth_method'] = 'noauth'
-
-    # Set defaults — interval is managed by backend tiered caching
-    config['update_interval'] = 10
-
-    # Debug mode
-    debug_choice = input_choice(
-        "Enable debug mode? (verbose logging for troubleshooting)",
-        ["No (production — minimal logging)", "Yes (development — detailed logs)"]
-    )
-    config['debug'] = debug_choice.startswith("Yes")
-
-    # ============ STEP 7: Review & Save ============
-    print_header("Step 7: Review Configuration")
-
-    print("Your configuration:\n")
-    print(f"  {Colors.BOLD}Node Connection:{Colors.ENDC}")
-    print(f"    Host:     {config['node_host']}")
-    print(f"    Port:     {config['node_port']}")
-    print(f"    Username: {config['node_username']}")
-    print(f"    Password: {'*' * len(config['node_password'])}")
-
-    print(f"\n  {Colors.BOLD}Dashboard API:{Colors.ENDC}")
-    print(f"    Port:     {config['dashboard_port']}")
-    if config.get('dashboard_auth_method') == 'apikey':
-        print(f"    Auth:     API Key")
-    elif config.get('dashboard_auth_method') == 'userpass':
-        print(f"    Auth:     {config['dashboard_username']}:{'*' * len(config.get('dashboard_password', ''))}")
-    else:
-        print(f"    Auth:     None (local only)")
-
-    confirm = input_choice(
-        "\nSave this configuration?",
-        ["Yes, save", "No, start over"]
-    )
-
-    if confirm == "No, start over":
-        return False  # Signal to restart
-
-    return _save_config(config)
+            ip = ipaddress.ip_address(parts[3].split('/')[0])
+        except ValueError:
+            continue
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip in cgnat:
+            continue
+        return str(ip)
+    return ''
 
 
 def _save_config(config: dict) -> bool:
@@ -1018,14 +700,27 @@ LOG_LEVEL={config.get('log_level', 'INFO')}
     print_info("Price is fetched automatically and cached every 5 minutes.")
 
     # Build and write setup.json
-    node_is_local = config['node_host'] in ('localhost', '127.0.0.1', '::1')
+    # S13 (v1.4.87): toolkit_mode decides whether devices on the local network
+    # reach the dashboard without logging in ('local') or not ('remote'). It was
+    # 'local' on every install with the node on this machine — a VPS included,
+    # where the "local network" is the provider's data centre.
+    _public = _public_ipv4()
+    toolkit_mode = 'remote' if _public else 'local'
     config_json = {
         'node_host':             config['node_host'],
         'node_port':             config['node_port'],
         'dashboard_port':        config['dashboard_port'],
         'dashboard_auth_method': config.get('dashboard_auth_method', 'userpass'),
-        'toolkit_mode':          'local' if node_is_local else 'remote',
+        'toolkit_mode':          toolkit_mode,
+        'local_node':            bool(config.get('local_node', True)),
     }
+    if _public:
+        print_info(f"This machine has a public address ({_public}): every device must log in,")
+        print_info("also on the local network (toolkit_mode: remote).")
+    else:
+        print_info("Only local-network addresses: devices on your own network open the")
+        print_info("dashboard without logging in (toolkit_mode: local). Set toolkit_mode to")
+        print_info("\"remote\" in config/setup.json to require a login everywhere.")
 
     if config.get('beneficiary_address'):
         config_json['beneficiary_address'] = config['beneficiary_address']
@@ -1067,8 +762,9 @@ LOG_LEVEL={config.get('log_level', 'INFO')}
         print(f"{Colors.WARNING}{'='*60}{Colors.ENDC}")
         print(f"{Colors.WARNING}  IMPORTANT — SAVE YOUR LOGIN CREDENTIALS{Colors.ENDC}")
         print(f"{Colors.WARNING}{'='*60}{Colors.ENDC}")
+        # The password itself was shown once, above; only its hash is stored.
         print(f"\n  Username: {config.get('dashboard_username', 'admin')}")
-        print(f"  Password: {config.get('dashboard_password', '')}")
+        print("  Password: the one shown above")
         print()
         print(f"{Colors.WARNING}  You will need these to log into the dashboard.{Colors.ENDC}")
         print(f"{Colors.WARNING}  They are stored in config/setup.json — keep that file safe.{Colors.ENDC}")
@@ -1084,44 +780,8 @@ LOG_LEVEL={config.get('log_level', 'INFO')}
         print(f"  as \"polygonscan_api_key\": \"your_key_here\"\n")
 
     print(f"{Colors.OKBLUE}Configuration saved!{Colors.ENDC}")
-    print()
-    # Detect own IP for access URL
-    import socket
-    dashboard_port = config.get('dashboard_port', 5000)
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(('8.8.8.8', 80))
-        own_ip = s.getsockname()[0]
-        s.close()
-    except Exception:
-        own_ip = 'localhost'
-
-    # Port reachability hint
-    print()
-    print_info("=" * 60)
-    print_info("ACCESSING YOUR DASHBOARD")
-    print_info("=" * 60)
-    print_info("")
-    print_success(f"Local access:    http://localhost:{dashboard_port}")
-    print_success(f"Network access:  http://{own_ip}:{dashboard_port}")
-    print_info("")
-    print_info("From another device (phone, other computer):")
-    print_info(f"  → http://{own_ip}:{dashboard_port}")
-    print_info("")
-    print_info("If you cannot reach it from another device:")
-    print_info(f"  Check UFW:    sudo ufw allow {dashboard_port}/tcp")
-    print_info(f"  Check UFW:    sudo ufw status")
-    print_info("  Behind NAT?   Forward port {dashboard_port} in your router to {own_ip}")
-    print_info("")
-    print_info("For secure remote access: use Tailscale (option 9 in the CLI menu)")
-    print_info("")
-
-    input(f"{Colors.OKBLUE}  → Press Enter to continue to the dashboard menu...{Colors.ENDC}")
-    print()
-    print("Next steps:")
-    print(f"  Start the dashboard:  ./start.sh")
-    print(f"  Access locally:       http://localhost:{dashboard_port}")
-    print(f"  Access from network:  http://{own_ip}:{dashboard_port}")
+    # The address to open is printed by setup.sh once the service runs (S12,
+    # v1.4.87): only then are the scheme, port and reachable addresses known.
     print()
 
     return True

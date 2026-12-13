@@ -1559,7 +1559,7 @@ const MysteriumDashboard = () => {
     } catch { return null; }
   });
   const selectedNodeRef = useRef(null); // keep ref in sync for fetchMetrics
-  // v1.4.68: true while the Tunnels & Sessions panel is open. fetchMetrics asks for
+  // v1.4.68: true while the Clients & Tunnels panel is open. fetchMetrics asks for
   // the session lists only then (?lists=0 otherwise); a ref so that opening the
   // panel does not recreate fetchMetrics and restart the poll interval.
   const sessionListsWantedRef = useRef(false);
@@ -2154,7 +2154,7 @@ const MysteriumDashboard = () => {
     };
   }, [isConnected, fetchMetrics, updateInterval]);
 
-  // v1.4.68: the session lists travel only while the Tunnels & Sessions panel is
+  // v1.4.68: the session lists travel only while the Clients & Tunnels panel is
   // open. Opening it fetches at once, so the lists appear without waiting for the
   // next 5 s poll; closing it makes the next poll ask with ?lists=0.
   useEffect(() => {
@@ -2299,7 +2299,7 @@ const MysteriumDashboard = () => {
               <p className="text-slate-400 mb-6">The dashboard hasn't been configured yet.</p>
               <p className="text-sm text-slate-500 mb-4">Run the setup wizard:</p>
               <code className="block bg-slate-800 p-4 rounded border border-slate-700 text-sm mb-4">
-                ./bin/setup.sh
+                sudo ./setup.sh
               </code>
               <p className="text-xs text-slate-500 mb-4">Then start the toolkit and refresh this page:</p>
               <code className="block bg-slate-800 p-3 rounded border border-slate-700 text-sm mb-5">
@@ -2364,7 +2364,7 @@ const MysteriumDashboard = () => {
                   <div className="mt-2 text-xs text-slate-400 space-y-1">
                     <div>Is the toolkit backend running? Start it with <code className="bg-slate-800 px-1 rounded">./start.sh</code></div>
                     <div>Is the Mysterium node running? Check: <code className="bg-slate-800 px-1 rounded">sudo systemctl status mysterium-node</code></div>
-                    <div>Node UI: <a href="http://localhost:4449/ui" target="_blank" rel="noopener noreferrer" className="text-slate-300 underline">http://localhost:4449/ui</a></div>
+                    <div>NodeUI: <a href="http://localhost:4449" target="_blank" rel="noopener noreferrer" className="text-slate-300 underline">http://localhost:4449</a></div>
                   </div>
                 )}
               </div>
@@ -2427,7 +2427,7 @@ const MysteriumDashboard = () => {
                   <div className="mt-2 text-xs text-slate-400 space-y-1">
                     <div>Is the toolkit backend running? Start it with <code className="bg-slate-800 px-1 rounded">./start.sh</code></div>
                     <div>Is the Mysterium node running? Check: <code className="bg-slate-800 px-1 rounded">sudo systemctl status mysterium-node</code></div>
-                    <div>Node UI: <a href="http://localhost:4449/ui" target="_blank" rel="noopener noreferrer" className="text-slate-300 underline">http://localhost:4449/ui</a></div>
+                    <div>NodeUI: <a href="http://localhost:4449" target="_blank" rel="noopener noreferrer" className="text-slate-300 underline">http://localhost:4449</a></div>
                   </div>
                 )}
               </div>
@@ -3226,6 +3226,18 @@ const MysteriumDashboard = () => {
                 <button onClick={() => setFleetRemoveError('')} className="text-red-400/70 hover:text-red-300" title="Dismiss">✕</button>
               </div>
             )}
+            {/* v1.4.87: a toolkit installed without a node of its own starts here,
+                with no nodes yet. */}
+            {fleetNodes.length === 0 && (
+              <div className="mb-4 p-4 rounded-xl border border-violet-500/30 bg-violet-500/5 text-sm text-slate-300">
+                <div className="font-semibold text-violet-200 mb-1">No nodes yet</div>
+                <div className="text-xs text-slate-400">
+                  This toolkit has no node of its own. Use <strong className="text-violet-300">⊕ Add Node</strong> above
+                  and enter the address and API key of the toolkit on each node machine. The API key is shown
+                  at the end of setup on that machine, and in its config/setup.json (dashboard_api_key).
+                </div>
+              </div>
+            )}
             {/* Node cards grid */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               {fleetNodes.map(n => {
@@ -3775,21 +3787,30 @@ const MysteriumDashboard = () => {
               <div className="inline-block p-2 rounded mb-3 text-emerald-400 bg-emerald-500/10 border border-emerald-500/30">
                 <Activity className="w-4 h-4" />
               </div>
-              <h3 className="text-xs font-semibold text-slate-300 tracking-wide mb-2">Tunnels & Sessions</h3>
+              <h3 className="text-xs font-semibold text-slate-300 tracking-wide mb-2">Clients & Tunnels</h3>
               <div className="flex items-center gap-2">
-                <div className="text-2xl font-bold mb-1">{safeNum(metrics.live_connections?.active ?? metrics.sessions?.vpn_tunnel_count ?? 0)}</div>
-                {safeNum(metrics.live_connections?.active ?? metrics.sessions?.vpn_tunnel_count ?? 0) > 0 && (
+                <div className="text-2xl font-bold mb-1">{safeNum(metrics.clients?.connected || 0)}</div>
+                {safeNum(metrics.clients?.connected || 0) > 0 && (
                   <div className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse mb-1" />
                 )}
               </div>
               <div className="text-xs text-slate-400">
                 {(() => {
+                  // v1.4.87: three different counts. A client is one consumer
+                  // wallet; it can hold several sessions; every session of a
+                  // tunnel service has its own tunnel, a quic_scraping session
+                  // has none. The big number is clients.
                   const tunnels  = safeNum(metrics.live_connections?.active ?? metrics.sessions?.vpn_tunnel_count ?? 0);
                   const sessions = safeNum(metrics.sessions?.active || 0);
-                  const clients  = safeNum(metrics.sessions?.active_unique_consumers || 0);
-                  const parts = [`${tunnels} tunnel${tunnels !== 1 ? 's' : ''}`];
-                  if (sessions > 0) parts.push(`${sessions} session${sessions !== 1 ? 's' : ''}`);
-                  if (clients > 0) parts.push(`${clients} client${clients !== 1 ? 's' : ''}`);
+                  const clients  = safeNum(metrics.clients?.connected || 0);
+                  const noTunnel = safeNum(metrics.sessions?.active_no_tunnel_sessions || 0);
+                  const probes   = safeNum(metrics.sessions?.monitoring_tunnels || 0);
+                  const parts = [`${clients} client${clients !== 1 ? 's' : ''}`];
+                  if (metrics.clients?.from_tunnels) parts[0] += ' (counted from tunnels)';
+                  parts.push(`${sessions} session${sessions !== 1 ? 's' : ''}`);
+                  parts.push(`${tunnels} tunnel${tunnels !== 1 ? 's' : ''}`);
+                  if (probes > 0) parts.push(`${probes} monitoring`);
+                  if (noTunnel > 0) parts.push(`${noTunnel} QUIC (no tunnel needed)`);
                   // "4 tunnels · 7 sessions · 7 clients" read as though all three
                   // described the same thing at different granularity. They do
                   // not: tunnels come from the kernel and sessions from the
@@ -4086,9 +4107,11 @@ const MysteriumDashboard = () => {
                       </>
                     ) : (
                       <div className="text-xs text-slate-500 py-8 text-center">
-                        {safeNum(metrics.clients?.connected || 0) > 0
-                          ? `${safeNum(metrics.clients.connected)} service connections active but no VPN tunnel interfaces detected`
-                          : 'No active tunnels — waiting for consumers to connect'}
+                        {safeNum(metrics.sessions?.active_no_tunnel_sessions || 0) > 0
+                          ? safeNum(metrics.sessions.active_no_tunnel_sessions) + ' active session(s) of a service that needs no tunnel (quic_scraping) — no tunnel to show'
+                          : safeNum(metrics.clients?.connected || 0) > 0
+                            ? safeNum(metrics.clients.connected) + ' client(s) connected, but no tunnel interface is visible on this machine'
+                            : 'No active tunnels — waiting for consumers to connect'}
                       </div>
                     );
                   })()}
@@ -5724,37 +5747,11 @@ const MysteriumDashboard = () => {
                   <p className="text-slate-400">
                     Monitor multiple Mysterium nodes from one central dashboard. Each node keeps its own data — nothing is ever mixed between nodes.<br/><br/>
 
-                    <strong className="text-slate-300">Installation types:</strong><br/>
-                    <strong className="text-emerald-400">Type 1 — Full install</strong> — node on this machine, full dashboard. Default for your main node machine.<br/>
-                    <strong className="text-emerald-400">Type 2 — Fleet master</strong> — central dashboard. Guides you through nodes.json setup after the wizard.<br/>
-                    <strong className="text-emerald-400">Type 3 — Lightweight backend</strong> — backend only, no browser UI, no Node.js needed. For remote nodes monitored by a fleet master.<br/><br/>
-
-                    <strong className="text-slate-300">Step 1</strong> — Install toolkit on each node (Type 1 or Type 3)<br/>
-                    <strong className="text-slate-300">Step 2</strong> — Find each node's API key: <code className="bg-slate-800 px-1 rounded">config/setup.json</code> → <code className="bg-slate-800 px-1 rounded">dashboard_api_key</code><br/>
-                    <strong className="text-slate-300">Step 3</strong> — Ensure port 5000 is reachable (router port forwarding if behind NAT)<br/>
-                    <strong className="text-slate-300">Step 4</strong> — Use the <strong className="text-violet-300">⊕ Add Node</strong> button in the fleet header to add nodes via IP — no manual nodes.json editing needed. Enter <code className="bg-slate-800 px-1 rounded">http://NODE_IP:5000</code> (just the IP works too — port and protocol are auto-filled). Click <strong className="text-slate-300">⚡ Test Connection</strong> to auto-discover identity, version and NAT. Find the API key in the remote node's <code className="bg-slate-800 px-1 rounded">config/setup.json</code> → <code className="bg-slate-800 px-1 rounded">dashboard_api_key</code>.<br/>
-                    <strong className="text-slate-300">Step 5</strong> — Restart toolkit. Fleet overview appears automatically.<br/><br/>
-                  </p>
-                  <pre className="bg-slate-900/60 rounded p-2 text-[10px] text-cyan-300 overflow-x-auto mt-1 mb-2">{`{
-  "nodes": [
-    {
-      "id": "vps",
-      "label": "My VPS Node",
-      "url": "http://localhost:4050",
-      "toolkit_url": "http://localhost:5000",
-      "toolkit_api_key": "YOUR_VPS_API_KEY"
-    },
-    {
-      "id": "home",
-      "label": "Home Node",
-      "url": "http://YOUR_HOME_IP:4050",
-      "toolkit_url": "http://YOUR_HOME_IP:5000",
-      "toolkit_api_key": "YOUR_HOME_API_KEY"
-    }
-  ]
-}`}</pre>
-                  <p className="text-slate-400">
-                    <strong className="text-slate-300">Hot-reload:</strong> edit nodes.json while running — changes apply within 30s.<br/>
+                    <strong className="text-slate-300">How to build a fleet:</strong><br/>
+                    <strong className="text-slate-300">1</strong> — Install the toolkit on every node machine with <code className="bg-slate-800 px-1 rounded">sudo ./setup.sh</code>. There are no install types: setup detects the node itself. A machine without a node can be a fleet master too — choose "no node here" when setup asks.<br/>
+                    <strong className="text-slate-300">2</strong> — On the machine you want as your control screen, use <strong className="text-violet-300">⊕ Add Node</strong> in the fleet header. Enter the other machine's toolkit address, <code className="bg-slate-800 px-1 rounded">http://NODE_IP:5000</code> (just the IP works too), and its <strong className="text-slate-300">toolkit API key</strong> — shown at the end of setup on that machine, and in its <code className="bg-slate-800 px-1 rounded">config/setup.json</code> → <code className="bg-slate-800 px-1 rounded">dashboard_api_key</code>. <strong className="text-slate-300">⚡ Test Connection</strong> checks both. The fleet view opens by itself after the first node is added.<br/>
+                    <strong className="text-slate-300">3</strong> — Connect the machines over your LAN or Tailscale. Do not forward port 5000 on your router: the fleet traffic carries API keys.<br/><br/>
+                    The list is kept in <code className="bg-slate-800 px-1 rounded">config/nodes.json</code> on the master (hot-reloaded within 30s if you edit it by hand), with a safety copy outside the install directory.<br/>
                     <span className="text-amber-400">Fleet mode is in beta — verify port reachability before relying on it in production.</span>
                   </p>
                 </div>
@@ -5766,12 +5763,11 @@ const MysteriumDashboard = () => {
 
                 <div>
                   <h4 className="text-emerald-400 font-semibold mb-1">Setup &amp; Kernel Tuning</h4>
-                  <p className="text-slate-400">Setup (setup.sh) runs kernel optimisations automatically at step 9 — no manual commands needed. In a container these are skipped entirely: the kernel belongs to the host, so writing sysctl there either fails or reaches outside the container. Setup says so when it detects one. Creates: <code className="bg-slate-800 px-1 rounded">/etc/sysctl.d/99-mysterium-node.conf</code> (kernel network params) and <code className="bg-slate-800 px-1 rounded">tcp_bbr.conf</code> (BBR on boot). Both survive reboot. Since v1.4.40 setup no longer installs a CPU governor service or RPS units: pinning every core to performance on boot and installing RPS scripts changes the machine rather than the node, and neither has a measured benefit for a node that spends its time waiting on packets. If an older version installed them, Unpersist removes them. If you skipped setup or upgraded from an older version, use the System Health panel to apply and persist the fixes that remain.</p>
-                  <p className="text-slate-400 mt-1"><strong className="text-slate-300">Existing config detection</strong> — if <code className="bg-slate-800 px-1 rounded">config/setup.json</code> already exists when you run setup.sh, you will be asked whether to keep it. Choosing yes skips the entire setup wizard and reconstructs <code className="bg-slate-800 px-1 rounded">.env</code> from the existing config automatically. Your node password, API key, port and all other settings are preserved.</p>
+                  <p className="text-slate-400">Setup (<code className="bg-slate-800 px-1 rounded">sudo ./setup.sh</code>) checks the node first: running → it installs the toolkit; installed but stopped → it offers to start it; none → install one now, or use this toolkit only to watch other nodes. It then asks two things — how you log in and whether to use HTTPS — and does the rest: firewall rules, the service that starts the toolkit at boot, the privileged helper and sudoers, and the hourly auto-update. Near the end it offers the recommended system settings, the same as <strong className="text-slate-300">Fix All</strong> below; in a container these are skipped entirely: the kernel belongs to the host, so writing sysctl there either fails or reaches outside the container. Creates: <code className="bg-slate-800 px-1 rounded">/etc/sysctl.d/99-mysterium-node.conf</code> (kernel network params) and <code className="bg-slate-800 px-1 rounded">tcp_bbr.conf</code> (BBR on boot). Both survive reboot. Since v1.4.40 setup no longer installs a CPU governor service or RPS units: pinning every core to performance on boot and installing RPS scripts changes the machine rather than the node, and neither has a measured benefit for a node that spends its time waiting on packets. If an older version installed them, Unpersist removes them. If you skipped setup or upgraded from an older version, use the System Health panel to apply and persist the fixes that remain.</p>
+                  <p className="text-slate-400 mt-1"><strong className="text-slate-300">Running setup again</strong> — on an existing install setup offers <strong className="text-slate-300">Update this install</strong> (keeps the configuration and runs every other step) or <strong className="text-slate-300">Start over</strong> (deletes the configuration, the venv and the frontend build; tracked data and the fleet list stay).</p>
                   <p className="text-slate-400 mt-1"><strong className="text-slate-300">nodes.json migration</strong> — when setup.sh detects a previous toolkit installation, it automatically copies <code className="bg-slate-800 px-1 rounded">config/nodes.json</code> (fleet node list) alongside earnings, sessions and traffic databases. On update via update.sh, nodes.json is backed up before git pull and restored if the pull would overwrite it.</p>
-                  <p className="text-slate-400 mt-1"><strong className="text-slate-300">Autostart (option 8)</strong> — installs a systemd service <code className="bg-slate-800 px-1 rounded">mysterium-toolkit</code> that starts the backend automatically at every boot. The service starts <strong className="text-slate-300">after</strong> the Mysterium node service so snapshots are never missed at boot. Restarts automatically after crashes (15 second delay, up to 5 retries). Works on laptops and VPS — no login required.</p>
-                  <p className="text-slate-400 mt-1"><span className="text-amber-400 font-semibold">Type 3 (lightweight) autostart order:</span> start the backend manually first via option 1 or <code className="bg-slate-800 px-1 rounded">./start.sh</code>, <strong className="text-slate-300">then</strong> activate autostart via option 6 (Type 3). Activating autostart before the backend is running will fail on this node type.</p>
-                  <p className="text-slate-400 mt-1"><span className="text-amber-400 font-semibold">First-enable tip:</span> on the first enable, the service may show a warning and fail within the 25s window — this is normal. Systemd auto-retries after 15s. If still failed: <strong className="text-slate-300">disable → wait 10s → enable again</strong>. The second attempt always succeeds because the port is fully free by then.</p>
+                  <p className="text-slate-400 mt-1"><strong className="text-slate-300">Autostart</strong> — setup installs and enables the service <code className="bg-slate-800 px-1 rounded">mysterium-toolkit</code>: it starts the backend at every boot, <strong className="text-slate-300">after</strong> the Mysterium node service, and restarts it after a crash. <code className="bg-slate-800 px-1 rounded">./start.sh</code> → Autostart on Boot switches it off and on.</p>
+                  <p className="text-slate-400 mt-1"><strong className="text-slate-300">Three secrets</strong> — the <strong className="text-slate-300">NodeUI password</strong> (chosen in NodeUI's onboarding) is how the toolkit reads the node. The <strong className="text-slate-300">MMN API key</strong> from mystnodes.com is entered in NodeUI only; the toolkit never needs it. The <strong className="text-slate-300">toolkit API key</strong> is your login for this dashboard and what a fleet master uses to read this machine.</p>
                 </div>
 
                 <div>
@@ -5780,13 +5776,13 @@ const MysteriumDashboard = () => {
                   <p className="text-slate-400 mt-1"><strong className="text-slate-300">CPU Governor (adaptive)</strong> — adjusts automatically every 10 minutes based on active session count: 0 sessions → powersave · 1–5 → schedutil (kernel-managed) · 6+ → performance. No manual action needed. Keeps CPU cool at idle, fast under load.</p>
                   <p className="text-slate-400 mt-1"><strong className="text-slate-300">Firewall Rules</strong> — the Mysterium node manages its own iptables rules. It creates a <code className="bg-slate-800 px-1 rounded">MYST</code> chain in the NAT table (blackholes private networks 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 127.0.0.0/8 → 240.0.0.1 so consumers can't reach your LAN), and adds <code className="bg-slate-800 px-1 rounded">FORWARD --source 10.182.x.x/24 ACCEPT</code> rules per consumer session. The toolkit never modifies these rules. <strong className="text-slate-300">Firewall Cleanup</strong> removes duplicate FORWARD rules that accumulate when consumers disconnect without proper teardown. It also migrates any <code className="bg-slate-800 px-1 rounded">MYSTERIUM-FORWARD</code> chain (created by older toolkit versions) back to the correct structure. Run cleanup monthly or when duplicate rules are shown.</p>
                   <p className="text-slate-400 mt-1"><strong className="text-slate-300">Connection Tracking (adaptive)</strong> — conntrack table auto-scales with VPN tunnel count: 0–4 tunnels → 128K · 5–19 → 256K · 20+ → 512K. Applied automatically every 10 minutes. The CPU governor is no longer adjusted with it: since v1.4.41 that only happens when <code className="bg-slate-800 px-1 rounded">manage_cpu_governor</code> is set to true in config/setup.json, because re-clocking the host affects every workload on it, not just the node.</p>
-                  <p className="text-slate-400 mt-1"><strong className="text-slate-300">Sudoers</strong> — setup.sh writes <code className="bg-slate-800 px-1 rounded">/etc/sudoers.d/mysterium-toolkit</code> with three passwordless entries: the toolkit helper (<code className="bg-slate-800 px-1 rounded">/usr/local/lib/mysterium-toolkit/toolkit-helper</code>, a root-owned script with a closed list of checked actions that every health fix, firewall and fail2ban change goes through), <code className="bg-slate-800 px-1 rounded">update.sh</code> and <code className="bg-slate-800 px-1 rounded">bin/node_update.sh</code>. Nothing else runs as root. These rules never expire — health fixes work permanently without a timeout.</p>
+                  <p className="text-slate-400 mt-1"><strong className="text-slate-300">Sudoers</strong> — setup.sh (on every install) and update.sh write <code className="bg-slate-800 px-1 rounded">/etc/sudoers.d/mysterium-toolkit</code> with three passwordless entries: the toolkit helper (<code className="bg-slate-800 px-1 rounded">/usr/local/lib/mysterium-toolkit/toolkit-helper</code>, a root-owned script with a closed list of checked actions that every health fix, firewall and fail2ban change goes through), <code className="bg-slate-800 px-1 rounded">update.sh</code> and <code className="bg-slate-800 px-1 rounded">bin/node_update.sh</code>. Nothing else runs as root. These rules never expire — health fixes work permanently without a timeout.</p>
                 </div>
 
                 <div>
                   <h4 className="text-emerald-400 font-semibold mb-1">Updating the Toolkit</h4>
                   <p className="text-slate-400"><strong className="text-slate-300">Fleet update button</strong> — in the fleet dashboard, each node card shows an <strong className="text-slate-300">↑ Update</strong> button when a newer version exists on the branch <em>that node</em> is on — each node reports this itself, so a node on main is never offered a dev version, and a node newer than the master is never offered an older one. Clicking it triggers a remote update on that node: git pull → pip deps → frontend rebuild → service restart. An <strong className="text-slate-300">↑ Update All</strong> button updates all nodes in parallel. <strong className="text-slate-300">Automatic updates</strong> — a systemd timer checks hourly whether the VERSION on your branch differs from the installed one, and runs the update if it does. It follows the branch the install is checked out on, so an install on <code className="bg-slate-800 px-1 rounded">main</code> only moves when a release is merged there. Since v1.4.23 it states in the journal what it decided — <code className="bg-slate-800 px-1 rounded">journalctl -u mysterium-toolkit-update</code> — rather than reporting success over work it skipped. Turn it off with the auto-update toggle in the header.</p>
-                  <p className="text-slate-400 mt-1"><strong className="text-slate-300">Manual update</strong> — run <code className="bg-slate-800 px-1 rounded">./update.sh</code> (no sudo needed) from the toolkit directory. The script handles privileges internally. If it updates itself it re-runs with the new version, so seeing the banner twice is expected. <code className="bg-slate-800 px-1 rounded">config/setup.json</code> and <code className="bg-slate-800 px-1 rounded">config/nodes.json</code> are backed up before pull and restored automatically.</p>
+                  <p className="text-slate-400 mt-1"><strong className="text-slate-300">Manual update</strong> — run <code className="bg-slate-800 px-1 rounded">./update.sh</code> from the toolkit directory. It runs its system steps as root by itself and everything else — git, pip, npm, the backend — as you; with sudo it does the same. If it updates itself it re-runs with the new version, so seeing the banner twice is expected. <code className="bg-slate-800 px-1 rounded">config/setup.json</code> and <code className="bg-slate-800 px-1 rounded">config/nodes.json</code> are backed up before pull and restored automatically.</p>
                 </div>
 
                 <div>
@@ -5861,7 +5857,7 @@ const MysteriumDashboard = () => {
 
                 <div>
                   <h4 className="text-slate-400 font-semibold mb-1">npm &amp; node_modules</h4>
-                  <p className="text-slate-400"><strong className="text-slate-300">npm</strong> is a system package — the toolkit never installs or removes it. <strong className="text-slate-300">node_modules/</strong> is built during setup and not stored in the repository. On a fresh clone, <code className="bg-slate-800 px-1 rounded">setup.sh</code> installs and builds everything automatically. On update via <code className="bg-slate-800 px-1 rounded">update.sh</code>, the frontend is rebuilt from source.</p>
+                  <p className="text-slate-400"><strong className="text-slate-300">npm</strong> is a system package. Setup installs Node.js and npm when they are missing (each checked on its own); the toolkit never removes them. <strong className="text-slate-300">node_modules/</strong> is built during setup and not stored in the repository. On a fresh clone, <code className="bg-slate-800 px-1 rounded">setup.sh</code> installs and builds everything automatically. On update via <code className="bg-slate-800 px-1 rounded">update.sh</code>, the frontend is rebuilt from source.</p>
                 </div>
 
                 <div>
@@ -6113,7 +6109,6 @@ const EarningsEfficiencyChart = ({ backendUrl, authHeaders }) => {
   };
 
   const allDates = data.map(d => d.date);
-  const combinedVals = data.map(d => d.myst_per_gb).filter(v => v != null);
   // Volume-weighted blended rate: total earnings / total data across the whole window.
   // A plain mean of per-day ratios over-weights low-volume high-rate days (e.g. a day with
   // a few MB of Public traffic at ~3 MYST/GB counts as much as a day with 50 GB of B2B at
@@ -8311,7 +8306,6 @@ const EarningsCard = ({ earnings, backendUrl, authHeaders }) => {
   const earningsSource = earnings?.earnings_source || 'building';
   const isTracked = earningsSource === 'delta';
   const isRateLimited = earningsSource === 'rate_limited';
-  const isBuilding = earningsSource === 'building' || earningsSource === 'sessions';
   const displayUnsettled = safeEarnings.unsettled;
   // Only fall back to the inflated cumulative session_total when the identity API was
   // genuinely unreachable (rate-limited/blocked) — never on a real unsettled of 0, which
@@ -8320,7 +8314,6 @@ const EarningsCard = ({ earnings, backendUrl, authHeaders }) => {
   // raw 30-day token sum (can be 20, 100, 200+ MYST) labelled as if it were still owed.
   const showSessionFallback = isRateLimited && safeEarnings.session_total > 0;
 
-  const fmtEarning = (val) => val != null ? val.toFixed(4) : '—';
   const earningLabel = (val) => val != null
     ? <span className="text-emerald-300 font-semibold">{(val || 0).toFixed(4)}</span>
     : <span className="text-slate-500 font-semibold">— <span className="font-normal text-slate-600 text-[10px]">building</span></span>;

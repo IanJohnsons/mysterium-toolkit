@@ -1,6 +1,6 @@
 # Mysterium Node Toolkit
 
-![Version](https://img.shields.io/badge/version-1.4.86-brightgreen) ![License](https://img.shields.io/badge/license-AGPL--3.0-blue) ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey) ![Python](https://img.shields.io/badge/python-3.8%2B-blue)
+![Version](https://img.shields.io/badge/version-1.4.87-brightgreen) ![License](https://img.shields.io/badge/license-AGPL--3.0-blue) ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey) ![Python](https://img.shields.io/badge/python-3.8%2B-blue)
 
 A monitoring and management dashboard for [Mysterium Network](https://mysterium.network) VPN node operators. It runs on your own machine: no account, no cloud backend, no telemetry. Your session history, earnings and consumer data live in local SQLite files. A handful of public APIs are contacted for prices, node quality and update checks — every one of them is listed under [Privacy](#privacy).
 
@@ -13,40 +13,28 @@ A monitoring and management dashboard for [Mysterium Network](https://mysterium.
 
 ## Before you start
 
-Two questions decide how you install. Answer them first — it takes a minute and saves an hour.
+One rule: **install the toolkit on every machine that runs a node, and add the others in the dashboard.** There is no install type to choose.
 
-### 1. Do you already have a Mysterium node?
-
-| | What to do |
+| On this machine | What setup does |
 |---|---|
-| **No node yet** | The installer offers to install one. Say yes, pick your distro's method, then continue below. |
-| **Node already running here** | The installer detects it and skips straight to the toolkit. |
-| **Node runs on another machine** | Install the toolkit on that machine too — the dashboard reads the node over localhost, not over the network. |
+| **A node is running** | Detects it and installs the toolkit. |
+| **A node is installed but stopped** | Says so and offers to start it — it never installs a second one. |
+| **No node yet** | Asks: install a node here now, or use this toolkit only to watch nodes on other machines. |
 
-### 2. Which type of install?
-
-| Type | Install it when | What you get |
-|---|---|---|
-| **1 — Full** | This machine runs a node and you want to watch it | Dashboard on port 5000, CLI, kernel tuning, firewall rules |
-| **2 — Fleet master** | You have several nodes and want one screen for all of them | Everything in Type 1, plus a fleet view that reads your other machines |
-| **3 — Lightweight** | This machine runs a node but is weak (Pi, small VPS) and a fleet master watches it | Backend only — no dashboard, no Node.js, minimal memory |
-
-Running one node? Type 1, and you are done.
-
-Running three, like a VPS, a laptop and a Pi? Type 1 on each, then Type 2 on whichever machine you want as the control screen. Type 3 exists for machines too small to build a frontend — it still reports everything, it just has no screen of its own.
+"Only watch other nodes" is for a home PC or a small server without a node of its own: the dashboard opens in the fleet view, empty, and you add your node machines there.
 
 ### Requirements
 
-- Linux — Debian, Ubuntu, Parrot, Fedora, Arch or Alpine
+- Linux with systemd — Debian, Ubuntu, Raspberry Pi OS and Parrot are tested; Fedora and Arch install the node with Docker
 - x86_64, arm64 or armv7 — a Raspberry Pi 3, 4 or 5 is fine
 - Python 3.8 or newer
-- Node.js 18 or newer (Type 1 and 2; the installer offers to install it)
+- Node.js 18 or newer with npm, for the web dashboard — setup installs both when they are missing
 - `sudo` access
 - Disk space grows with your history — the install itself is small, the databases are what accumulate
 
 On a Raspberry Pi the installer reads `/proc/device-tree/model`, recognises the board and turns on **Pi mode**: the log level drops to WARNING to spare the SD card, and the web server runs a smaller thread pool. You can change it later under Settings.
 
-Pi Zero and Pi 1 (armv6) have no Node.js 18 build, so they cannot run a dashboard. Type 3 works there — the node is monitored from a fleet master.
+Where no Node.js 18 exists (Pi Zero and Pi 1, armv6), setup installs everything except the web dashboard. The toolkit still collects all data, has the terminal dashboard (`./start.sh`), and shows up in full on a fleet master.
 
 ---
 
@@ -58,32 +46,36 @@ cd mysterium-toolkit
 sudo ./setup.sh
 ```
 
-The installer is interactive and explains each step as it goes. It detects your node, asks which type you want, installs what is missing, and finishes with the address to open.
+Setup checks the node first, then installs what is missing and asks two things: how you log in to the dashboard, and whether to use HTTPS (it suggests the answer). Everything else is done for you — firewall rules, the service that starts the toolkit at boot, the hourly auto-update, and the permissions the dashboard needs. It ends with the toolkit running and the addresses to open.
 
-> Clone to a fixed directory name, without a version number in it. The autostart service points at this path — rename the directory and autostart breaks.
+> Clone to a fixed directory name, without a version number in it. The service points at this path — rename the directory and run `sudo ./setup.sh` again.
 
-When it is done:
+**Installing a node with setup.** Setup installs the official Mysterium package and changes nothing about how the node works. If apt wants to install a kernel or boot loader to satisfy the node's dependencies, setup shows the list and asks first; when your running kernel already has WireGuard it offers the Docker install instead. The package asks you to accept Mysterium's terms. After that, setup pauses while you finish the node's onboarding in NodeUI (`http://<this machine>:4449`): set the node password, claim the node on mystnodes.com with your MMN API key, and set your payout wallet. Then it asks for that node password and checks that the node is registered.
+
+**Three secrets, three names.** The *NodeUI password* is the node's own login; the toolkit uses it to read the node. The *MMN API key* comes from mystnodes.com and is entered in NodeUI only — the toolkit never needs it. The *toolkit API key* is your login for this dashboard, and what a fleet master uses to read this machine. Setup shows it once; it is also in `config/setup.json` (`dashboard_api_key`).
+
+When setup is done:
 
 ```
-Dashboard: http://YOUR_IP:5000
-API key:   shown once at the end of setup — save it
+Dashboard: http://localhost:5000          (this machine)
+           http://192.168.1.20:5000       (local network)
+           http://100.x.y.z:5000          (Tailscale, when it runs)
+Login:     your toolkit API key
 ```
 
-Open that address, paste the key, and you are in.
+> **Keep port 5000 off the internet.** Reach the dashboard from outside your home through Tailscale or a VPN, not a router port forward. On a machine with a public address (a VPS) setup requires a login from every device; at home, devices on your own network open the dashboard without one (`toolkit_mode` in `config/setup.json` changes that). **System Health → Dashboard Exposure** tells you whether this machine is exposed and gives the commands. The same goes for NodeUI on 4449.
 
-> **Keep port 5000 off the internet.** The dashboard listens on every address, and setup opens its port to any address when a firewall is active. On a LAN or over Tailscale that is what you want. On a VPS, or behind a router that forwards 5000, it puts the control panel for your node on the open internet — password protected, but exposed for no reason. Limit the port to your own networks (keep your fleet master allowed: it reaches each node on 5000) or use Tailscale. **System Health → Dashboard Exposure** tells you whether this machine is exposed and gives the commands. The same goes for the node's own Web UI on 4449.
+### More than one node
 
-### Installing a second or third node
+Install the toolkit on each node machine, exactly as above. Then pick the machine you want as your control screen and open its dashboard: **⊕ Add Node** takes the other machine's toolkit address (port 5000) and its toolkit API key. The machine where you add nodes becomes the fleet master; its own node gets a card too (the fleet page offers to add it in one click).
 
-Repeat the steps above on that machine. Then, on the machine you want as your control screen, run `sudo ./setup.sh` again and choose **Type 2 — Fleet master**. Add the other machines from the dashboard with **Add Node**: their toolkit address (port 5000) and their API key, which is in `config/setup.json` on that machine.
-
-Fleet traffic carries API keys, so send it over a private network. [Tailscale](docs/REFERENCE.md#tailscale) is the simplest way; the toolkit installs it for you if you want.
+Fleet traffic carries API keys, so send it over a private network. [Tailscale](docs/REFERENCE.md#tailscale) is the simplest way.
 
 ---
 
 ## Daily use
 
-**No node yet?** `./start.sh` → option **N** installs or reinstalls the Mysterium node itself — apt, docker, script or deb — and detects an existing install first. The same option is offered during setup when no node is found.
+**Node installer on its own.** `./start.sh` → option **N**, or `python3 scripts/node_installer.py`, installs the official Mysterium node — apt, Docker, the official script or a .deb — and detects an existing install first. It is the same installer setup offers when no node is found.
 
 
 ```bash
@@ -92,7 +84,7 @@ Fleet traffic carries API keys, so send it over a private network. [Tailscale](d
 ./update.sh     # pull the latest version and restart
 ```
 
-Never run `update.sh` with sudo. It repairs file ownership itself, and running it as root is what breaks that.
+`update.sh` runs its system steps as root by itself (sudoers allows exactly that) and everything else — git, pip, npm, the toolkit — as you. Running it with sudo does the same.
 
 **The toolkit updates itself.** A systemd timer checks hourly whether the VERSION
 on your branch differs from the installed one, and if it does it pulls and
@@ -107,11 +99,12 @@ journalctl -u mysterium-toolkit-update -n 20
 Turn it off with the auto-update toggle in the dashboard header, or disable the
 timer with `sudo systemctl disable --now mysterium-toolkit-update.timer`.
 
-**Autostart:** `./start.sh` → option 8 (Type 1 and 2) or option 6 (Type 3). This installs a systemd service that starts after the node service and restarts on crash. On a lightweight install, start the backend manually once and check that it runs before enabling autostart.
+**Autostart:** setup installs the `mysterium-toolkit` service, which starts after the node at every boot and restarts on a crash. `./start.sh` → Autostart switches it off and on.
 
 ```bash
 systemctl status mysterium-toolkit
 tail -f logs/backend.log      # the toolkit's own log — start here
+cat logs/backend.console.log  # start-up errors when it was started without the service
 journalctl -u mysterium-toolkit -f
 ```
 
@@ -133,7 +126,9 @@ journalctl -u mysterium-toolkit -f
 
 Most subsystems can be fixed with one click and locked so the change survives a reboot, and **Fix All** only touches the ones reporting a problem. Six report only: the firewall backend, swap, the CPU governor, the auto-RPS watcher, router port mapping and the NAT chain. Those change the machine rather than the node — the iptables backend is shared with ufw, Docker and fail2ban, a swapfile wears down an SD card, and the governor clocks every workload on the host. The adaptive governor that follows the session count is opt-in too: set `manage_cpu_governor` to true in `config/setup.json` if you want the toolkit to manage it. For these the toolkit reports what it sees and gives the command, and you decide whether to run it. Their findings are shown as information rather than warnings: a card you cannot act on is not a fault.
 
-**Payment errors** are counted separately. A node ends a session when the payment server answers with something its own code does not recognise; the dashboard shows how many sessions that cost in the last 24 hours, so a quiet earnings day can be told apart from a broken setup. This is read from the node's journal and happens inside the node, not in the toolkit.
+**Payment errors** are counted separately. A node ends a session when the payment server answers with something its own code does not recognise; the dashboard shows how many sessions that cost in the last 24 hours, so a quiet earnings day can be told apart from a broken setup. This is read from the node's journal and happens inside the node, not in the toolkit. The node writes these lines at warning and error level, so the card works whatever log level the node runs at.
+
+**Node log level.** The node logs at **debug** unless it is started with `--log-level=info` (or warn). Debug fills the journal fast — over a million lines in three days on a busy node — which matters on an SD card. Info keeps it small and loses nothing the dashboard counts. Which one you run is your choice; the toolkit never changes the node's configuration.
 
 Also included: node control (restart, settle, payment config), an on-chain wallet view via Polygonscan, a data manager with retention settings, fail2ban integration, eleven themes, and a terminal CLI.
 
@@ -180,12 +175,12 @@ systemctl status mysterium-toolkit
 curl -s localhost:5000/api/version
 ```
 
-**A fleet node shows offline.** Open its card, click ✎, then **Test Connection**. The error names the cause. Two common ones: the TequilAPI field must be `http://` (the node API has no TLS), and the toolkit address is port 5000 while the node API is 4050.
+**A fleet node shows offline.** Open its card, click ✎, then **Test Connection**. The error names the cause. The address to enter is the other machine's toolkit (port 5000), never its node API (4050).
 
 **`update.sh` fails on a git error.** Almost always file ownership after something was run with sudo:
 
 ```bash
-sudo chown -R $(whoami):$(whoami) ~/mysterium-toolkit
+sudo chown -R $(whoami): ~/mysterium-toolkit
 ./update.sh
 ```
 

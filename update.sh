@@ -115,7 +115,11 @@ fi
 # on "unable to append to .git/logs/refs/remotes/origin/dev". Test the whole
 # tree instead — one find, first hit is enough.
 if [ -d ".git" ] && [ -n "$_REAL_USER" ]; then
-    _GIT_FOREIGN=$(find .git ! -user "$_REAL_USER" -print -quit 2>/dev/null)
+    # U1 (v1.4.87): every find below ends in "|| true". Under set -e a find
+    # that exits non-zero — a start path that does not exist, as node_modules
+    # after a build — ended update.sh on the spot, silently, before the
+    # helper, sudoers, the timer and the restart.
+    _GIT_FOREIGN=$(find .git ! -user "$_REAL_USER" -print -quit 2>/dev/null) || true
     if [ -n "$_GIT_FOREIGN" ]; then
         echo -e "  ${YELLOW}⚠ .git contains files not owned by $_REAL_USER — fixing ownership...${NC}"
         echo -e "  ${DIM}    first offender: $_GIT_FOREIGN${NC}"
@@ -150,7 +154,7 @@ _SELF_BEFORE=$(md5sum "$0" 2>/dev/null | cut -d' ' -f1)
 # venv/ and node_modules/ are handled further down, before pip and npm.
 if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
     _pre_bad=$(find "$TOOLKIT_DIR" \( -path "$TOOLKIT_DIR/venv" -o -path "$TOOLKIT_DIR/node_modules" \) -prune \
-                    -o ! -user "$SUDO_USER" -print -quit 2>/dev/null)
+                    -o ! -user "$SUDO_USER" -print -quit 2>/dev/null) || true
     if [ -n "$_pre_bad" ]; then
         if find "$TOOLKIT_DIR" \( -path "$TOOLKIT_DIR/venv" -o -path "$TOOLKIT_DIR/node_modules" \) -prune \
                 -o ! -user "$SUDO_USER" -exec chown "$SUDO_USER:" {} + 2>/dev/null; then
@@ -376,8 +380,8 @@ if [ "$_REAL_USER" != "root" ]; then
             # find exits non-zero when it cannot resolve the user name, and an
             # unresolvable name also makes it print nothing — which would read as
             # "all good" and reintroduce the silence this check exists to break.
-            _bad=$(find "$_d" ! -user "$_REAL_USER" -print -quit 2>/dev/null)
-            _find_rc=$?
+            _find_rc=0
+            _bad=$(find "$_d" ! -user "$_REAL_USER" -print -quit 2>/dev/null) || _find_rc=$?
             if [ "$_find_rc" -ne 0 ]; then
                 echo -e "  ${YELLOW}⚠ could not check ownership of $(basename "$_d")/ — is '$_REAL_USER' a valid user?${NC}"
                 _bad=""
@@ -399,7 +403,7 @@ if [ "$_REAL_USER" != "root" ]; then
 
     # Files directly in the repository root (VERSION, README.md, update.sh, ...).
     # Not recursive: the directories are handled above, and venv/ must not be walked.
-    _root_bad=$(find "$TOOLKIT_DIR" -maxdepth 1 -type f ! -user "$_REAL_USER" 2>/dev/null)
+    _root_bad=$(find "$TOOLKIT_DIR" -maxdepth 1 -type f ! -user "$_REAL_USER" 2>/dev/null) || true
     if [ -n "$_root_bad" ]; then
         _n_bad=$(printf '%s\n' "$_root_bad" | wc -l)
         _root_fix_ok=1
@@ -536,8 +540,10 @@ F2B_MIG_EOF
 fi
 
 # ── Rebuild frontend ──────────────────────────────────────────────────────
-if [ "$SETUP_MODE" = "3" ]; then
-    echo -e "  ${DIM}Lightweight mode — skipping frontend build${NC}"
+# R8 (v1.4.87): setup.json stores the mode by name ("lightweight"); comparing
+# with "3" never matched, so a backend-only install rebuilt the frontend anyway.
+if [ "$SETUP_MODE" = "3" ] || [ "$SETUP_MODE" = "lightweight" ]; then
+    echo -e "  ${DIM}No web dashboard on this install (no usable Node.js) — skipping the frontend build${NC}"
 elif command -v npm &>/dev/null && [ -d ".build" ]; then
     echo -e "  Rebuilding frontend..."
     cp .build/package.json .build/vite.config.js .build/postcss.config.js .build/tailwind.config.js .build/index.html . 2>/dev/null || true
@@ -549,6 +555,13 @@ elif command -v npm &>/dev/null && [ -d ".build" ]; then
     # then failed with "Cannot find module .../vite.js". The six lines printed below
     # described that missing module — the actual cause was in the discarded output.
     mkdir -p logs
+    # v1.4.87: a ~/.npm left root-owned by an earlier setup run as root made
+    # every npm install here fail with EACCES. Hand it back first.
+    if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ] \
+       && [ -d "$_REAL_HOME/.npm" ] && [ -n "$(find "$_REAL_HOME/.npm" ! -user "$SUDO_USER" -print -quit 2>/dev/null || true)" ]; then
+        chown -R "$SUDO_USER:" "$_REAL_HOME/.npm" 2>/dev/null \
+            && echo -e "  ${DIM}  ~/.npm handed back to $SUDO_USER (an earlier run as root owned it)${NC}"
+    fi
     _NPM_LOG="logs/npm_install.log"
     _as_user npm install --legacy-peer-deps > "$_NPM_LOG" 2>&1
     _NPM_RC=$?
@@ -596,7 +609,7 @@ fi
 # it means a step here writes as root that should not, and that is a bug to report.
 if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
     _late=$(find "$TOOLKIT_DIR/.git" "$TOOLKIT_DIR/dist" "$TOOLKIT_DIR/venv" "$TOOLKIT_DIR/node_modules" \
-                 -maxdepth 2 ! -user "$SUDO_USER" -print -quit 2>/dev/null)
+                 -maxdepth 2 ! -user "$SUDO_USER" -print -quit 2>/dev/null) || true
     if [ -n "$_late" ]; then
         for _d in .git dist venv node_modules; do
             [ -e "$TOOLKIT_DIR/$_d" ] && chown -R "$SUDO_USER:" "$TOOLKIT_DIR/$_d" 2>/dev/null
@@ -614,60 +627,18 @@ fi
 chmod +x "$TOOLKIT_DIR"/bin/*.sh 2>/dev/null || true
 chmod +x "$TOOLKIT_DIR"/*.sh 2>/dev/null || true
 
-# ── Update systemd service path and sudoers ───────────────────────────────
-_SERVICE_FILE="/etc/systemd/system/mysterium-toolkit.service"
-if [ -f "$_SERVICE_FILE" ]; then
+# ── System pieces: unit, helper, sudoers, auto-update timer (v1.4.87) ──────
+# One definition for setup.sh, update.sh and start.sh, in bin/system_units.sh.
+# Sourced here, after the pull, so this run uses the version it just fetched.
+# shellcheck source=bin/system_units.sh
+. "$TOOLKIT_DIR/bin/system_units.sh"
+
+# The unit is rewritten only when the install has one: autostart stays the
+# operator's choice (setup.sh turns it on for a new install).
+if [ -f "$TK_SERVICE_FILE" ]; then
     echo -e "  Updating systemd service..."
-    _REAL_USER="${SUDO_USER:-${USER:-$(id -un)}}"
-    _REAL_HOME=$(getent passwd "$_REAL_USER" | cut -d: -f6)
-    _VENV_PYTHON="$TOOLKIT_DIR/venv/bin/python"
-    mkdir -p "$TOOLKIT_DIR/logs"
-[ "$(stat -c '%U' "$TOOLKIT_DIR/logs" 2>/dev/null)" = "root" ] && $SUDO chown -R "$_REAL_USER:" "$TOOLKIT_DIR/logs" 2>/dev/null || true
-
-    _MYST_SVC=""
-    # systemd needs the unit suffix here. Written without it, the dependency is
-    # refused outright — `systemd-analyze verify` reports "Failed to add
-    # dependency on mysterium-node, ignoring: Invalid argument" — and the toolkit
-    # is then free to start before the node it monitors, with nothing in the
-    # startup output to say so.
-    #
-    # The loop below matches on a substring of `systemctl list-units`, so it also
-    # matched the bare name; appending .service makes the result usable.
-    for _svc in mysterium-node myst mysterium; do
-        if systemctl list-units --all --no-legend 2>/dev/null | grep -q "^.*${_svc}.service"; then
-            _MYST_SVC="${_svc}.service"
-            break
-        fi
-    done
-    _AFTER_DEPS="network-online.target${_MYST_SVC:+ $_MYST_SVC}"
-
-    $SUDO tee "$_SERVICE_FILE" > /dev/null << UNIT_EOF
-[Unit]
-Description=Mysterium Node Monitoring Toolkit
-After=${_AFTER_DEPS}
-Wants=network-online.target
-StartLimitIntervalSec=0
-StartLimitBurst=0
-
-[Service]
-Type=simple
-User=$_REAL_USER
-WorkingDirectory=$TOOLKIT_DIR
-ExecStartPre=/bin/bash -c 'mkdir -p $TOOLKIT_DIR/logs && touch $TOOLKIT_DIR/logs/backend.log'
-ExecStart=$_VENV_PYTHON backend/app.py
-Restart=on-failure
-RestartSec=10
-StandardInput=null
-StandardOutput=journal
-StandardError=journal
-Environment=HOME=$_REAL_HOME
-
-[Install]
-WantedBy=multi-user.target
-UNIT_EOF
-    $SUDO systemctl daemon-reload
+    tk_write_unit
     echo -e "  ${GREEN}✓ Systemd service updated${NC}"
-
 fi
 
 # ── Migrate: move toolkit jail from jail.local block → standalone jail.d file ──
@@ -701,185 +672,31 @@ if [ "$_F2B_HAS_BLOCK" -eq 1 ]; then
     fi
 fi
 
-# ── Sudoers update — always runs, regardless of autostart ─────────────────
-# Runs unconditionally so fail2ban and other new permissions reach all users
-_REAL_USER="${SUDO_USER:-${USER:-$(id -un)}}"
-# ── Privileged helper (v1.4.60) ──────────────────────────────────────────
-# Every change the toolkit makes as root goes through this helper. sudo runs the
-# root-owned copy, never the file in the repository, which the toolkit user can
-# edit. Copied only when it changed, so an unchanged update asks for nothing.
-_HELPER_SRC="$TOOLKIT_DIR/bin/toolkit-helper.sh"
-_HELPER_DST="/usr/local/lib/mysterium-toolkit/toolkit-helper"
-if [ -f "$_HELPER_SRC" ] && ! cmp -s "$_HELPER_SRC" "$_HELPER_DST" 2>/dev/null; then
-    if $SUDO install -d -o root -g root -m 0755 /usr/local/lib/mysterium-toolkit \
-       && $SUDO install -o root -g root -m 0755 "$_HELPER_SRC" "$_HELPER_DST"; then
-        echo -e "  ${GREEN}✓ Privileged helper updated${NC}"
-    else
-        echo -e "  ${YELLOW}⚠ Could not install the privileged helper — health fixes use the previous sudo route${NC}"
-    fi
-fi
-
-_SUDOERS_FILE="/etc/sudoers.d/mysterium-toolkit"
-# Write sudoers via heredoc — multi-line format required for Parrot OS and
-# other security-hardened Debian distros that reject single-line sudoers content.
-_SUDOERS_NEW=$(cat << 'SUDOERS_CONTENT_EOF'
-# Mysterium Toolkit — passwordless sudo for specific commands only
-# Generated by update.sh — do not edit manually, re-run update.sh to update
-# v1.4.64: every root action of the dashboard goes through the toolkit helper,
-# a root-owned copy with a closed list of actions. The update scripts are the
-# two other entries.
-# Disable use_pty so sudo works from systemd timers and non-interactive shells (e.g. Parrot OS)
-SUDOERS_CONTENT_EOF
-)
-_SUDOERS_NEW="${_SUDOERS_NEW}
-Defaults:${_REAL_USER} !use_pty
-#
-${_REAL_USER} ALL=(ALL) NOPASSWD: \
-  ${TOOLKIT_DIR}/update.sh, \
-  ${TOOLKIT_DIR}/bin/node_update.sh, \
-  /usr/local/lib/mysterium-toolkit/toolkit-helper"
-# v1.4.47: the file is root-only (440), so a non-root install could never read
-# it: the comparison saw an empty string, rewrote the file on every update and
-# asked for the sudo password each time. Root installs read it directly; the
-# others compare against a checksum of what they last wrote, kept in config/.
-_SUDOERS_STAMP="$TOOLKIT_DIR/config/.sudoers.sha256"
-_SUDOERS_NEW_SUM=$(printf '%s\n' "$_SUDOERS_NEW" | sha256sum | cut -d' ' -f1)
-_SUDOERS_SAME=0
-if [ -f "$_SUDOERS_FILE" ]; then
-    if [ -r "$_SUDOERS_FILE" ]; then
-        _SUDOERS_CUR_SUM=$(sha256sum "$_SUDOERS_FILE" 2>/dev/null | cut -d' ' -f1)
-    else
-        _SUDOERS_CUR_SUM=$(cat "$_SUDOERS_STAMP" 2>/dev/null || true)
-    fi
-    [ "$_SUDOERS_NEW_SUM" = "$_SUDOERS_CUR_SUM" ] && _SUDOERS_SAME=1
-fi
-if [ "$_SUDOERS_SAME" -eq 0 ]; then
-    printf '%s\n' "$_SUDOERS_NEW" | $SUDO tee "$_SUDOERS_FILE" > /dev/null
-    $SUDO chmod 440 "$_SUDOERS_FILE"
-    if $SUDO visudo -c -f "$_SUDOERS_FILE" >/dev/null 2>&1; then
-        mkdir -p "$TOOLKIT_DIR/config" 2>/dev/null || true
-        if ! printf '%s\n' "$_SUDOERS_NEW_SUM" > "$_SUDOERS_STAMP" 2>/dev/null; then
-            echo -e "  ${YELLOW}⚠ Could not record the sudoers checksum in config/ — the next update will ask for the password again${NC}"
-        fi
-        echo -e "  ${GREEN}✓ Sudoers updated — health fixes and firewall access enabled${NC}"
-    else
-        $SUDO rm -f "$_SUDOERS_FILE"
-        echo -e "  ${YELLOW}⚠ Sudoers validation failed — skipped${NC}"
-    fi
-else
-    echo -e "  ${DIM}  Sudoers unchanged${NC}"
-fi
-
-# ── Auto-update wrapper — always rewrite so path is correct ──────────────
-# The wrapper is always rewritten on every update.sh run so that:
-#   1. A broken wrapper from an older install gets fixed automatically
-#   2. If the toolkit moved to a different directory the path stays correct
-_WRAPPER="/usr/local/bin/mysterium-toolkit-update-check.sh"
-if command -v systemctl &>/dev/null; then
-    _REAL_USER="${SUDO_USER:-${USER:-$(id -un)}}"
-    $SUDO tee "$_WRAPPER" > /dev/null << WRAPPER_EOF
-#!/bin/bash
-# Auto-generated by update.sh — do not edit manually
-CURRENT=\$(cat "$TOOLKIT_DIR/VERSION" 2>/dev/null)
-# v1.4.0: compare against the branch this install is on, not always main. An
-# install on a test branch used to see main's version number and update forever.
-BRANCH=\$(cd "$TOOLKIT_DIR" && git rev-parse --abbrev-ref HEAD 2>/dev/null)
-[ -z "\$BRANCH" ] || [ "\$BRANCH" = "HEAD" ] && BRANCH=main
-LATEST=\$(curl -sf "https://raw.githubusercontent.com/IanJohnsons/mysterium-toolkit/\$BRANCH/VERSION" 2>/dev/null)
-
-# v1.4.68: a branch chosen on the dashboard (setup.json "update_branch") makes this
-# run update.sh even at the same version number — update.sh does the switch. Not
-# while that branch is behind this install: update.sh refuses that switch, and the
-# run would only restart the toolkit every hour for nothing.
-SWITCH=""
-WANT=\$(python3 -c 'import json,sys
-try:
-    b = json.load(open(sys.argv[1])).get("update_branch", "")
-except Exception:
-    b = ""
-print(b if b in ("main", "dev") else "")' "$TOOLKIT_DIR/config/setup.json" 2>/dev/null)
-if [ -n "\$WANT" ] && [ "\$WANT" != "\$BRANCH" ] && [ -n "\$CURRENT" ]; then
-    WLATEST=\$(curl -sf "https://raw.githubusercontent.com/IanJohnsons/mysterium-toolkit/\$WANT/VERSION" 2>/dev/null)
-    if [ -z "\$WLATEST" ]; then
-        echo "auto-update: could not fetch the VERSION for branch \$WANT — no switch this run"
-    elif [ "\$WLATEST" != "\$CURRENT" ] && [ "\$(printf '%s\n%s\n' "\$CURRENT" "\$WLATEST" | sort -V | head -1)" = "\$WLATEST" ]; then
-        echo "auto-update: switch to \$WANT waits until it reaches \$CURRENT (it is at \$WLATEST)"
-    else
-        SWITCH=1
-    fi
-fi
-
-# Everything below reports why it did nothing. This script used to end in a bare
-# exit 0 on every path, so a failed version check and an up-to-date install were
-# indistinguishable: systemd logged "Finished successfully" hourly while the
-# machine sat on an older release. Output goes to the journal via the unit.
-if [ -z "\$CURRENT" ]; then
-    echo "auto-update: cannot read \$TOOLKIT_DIR/VERSION — skipping"
-    exit 0
-fi
-if [ -n "\$SWITCH" ]; then
-    echo "auto-update: switching \$BRANCH -> \$WANT (\$CURRENT -> \$WLATEST), chosen on the dashboard"
-else
-    if [ -z "\$LATEST" ]; then
-        echo "auto-update: could not fetch the VERSION for branch \$BRANCH from GitHub — skipping"
-        exit 0
-    fi
-    if [ "\$CURRENT" = "\$LATEST" ]; then
-        echo "auto-update: already on \$CURRENT (\$BRANCH)"
-        exit 0
-    fi
-    echo "auto-update: \$CURRENT -> \$LATEST on \$BRANCH"
-fi
-if [ "\$(id -u)" -eq 0 ]; then
-    exec "$TOOLKIT_DIR/update.sh"
-fi
-# sudo -n fails outright without NOPASSWD, and an exec that cannot start leaves
-# nothing behind to explain the silence.
-# v1.4.64: ask sudo about this script itself. \`sudo -n true\` stopped working
-# when sudoers was reduced to the helper and the two update scripts.
-if ! sudo -n -l "$TOOLKIT_DIR/update.sh" >/dev/null 2>&1; then
-    echo "auto-update: sudo requires a password for \$(whoami) — cannot update unattended"
-    echo "auto-update: run ./update.sh by hand, or grant NOPASSWD for it"
-    exit 1
-fi
-exec sudo -n "$TOOLKIT_DIR/update.sh"
-WRAPPER_EOF
-    # tee keeps the mode of an existing file, so the wrapper stays executable;
-    # chmod is needed only the first time. `chmod +x` is not in the passwordless
-    # list, so running it every update asked for the password each time.
-    [ -x "$_WRAPPER" ] || $SUDO chmod +x "$_WRAPPER"
-fi
-
-# ── Auto-update timer — always rewrite service file so User/path stay correct ──
-_TIMER_FILE="/etc/systemd/system/mysterium-toolkit-update.timer"
-_TIMER_SVC="/etc/systemd/system/mysterium-toolkit-update.service"
-if command -v systemctl &>/dev/null; then
-    _REAL_USER="${SUDO_USER:-${USER:-$(id -un)}}"
-    # Always rewrite the timer file
-    printf '[Unit]\nDescription=Mysterium Toolkit auto-update\n\n[Timer]\nOnCalendar=hourly\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n' \
-        | $SUDO tee "$_TIMER_FILE" > /dev/null
-    # Always rewrite the service file — ensures User, WorkingDirectory and ExecStart are current
-    printf '[Unit]\nDescription=Mysterium Toolkit auto-update\n\n[Service]\nType=oneshot\nUser=%s\nWorkingDirectory=%s\nExecStart=%s\n' \
-        "$_REAL_USER" "$TOOLKIT_DIR" "$_WRAPPER" \
-        | $SUDO tee "$_TIMER_SVC" > /dev/null
-    $SUDO systemctl daemon-reload 2>/dev/null || true
-    $SUDO systemctl enable mysterium-toolkit-update.timer 2>/dev/null || true
-    # Start only if not already active
-    systemctl is-active --quiet mysterium-toolkit-update.timer 2>/dev/null \
-        || $SUDO systemctl start mysterium-toolkit-update.timer 2>/dev/null || true
-    # v1.4.49: say so when the timer is not running — this line printed either
-    # way, and a timer that failed to start meant no unattended updates at all.
-    if systemctl is-active --quiet mysterium-toolkit-update.timer 2>/dev/null; then
-        echo -e "  ${GREEN}✓ Auto-update timer refreshed${NC}"
-    else
-        echo -e "  ${YELLOW}⚠ Auto-update timer is not running — unattended updates are off${NC}"
-        echo -e "  ${DIM}    sudo systemctl start mysterium-toolkit-update.timer${NC}"
-    fi
-fi
+# ── Helper, sudoers and the auto-update timer — always, regardless of autostart ──
+tk_install_helper || true
+tk_write_sudoers || true
+tk_write_update_timer || true
 
 # ── Restart backend ───────────────────────────────────────────────────────
 echo
 echo -e "  Restarting backend..."
+# U2 (v1.4.87): the port this install really serves on, not always 5000, and
+# only this install's own backend is stopped — never "whatever listens there".
+_DASH_PORT=$(python3 -c 'import json,sys
+try:
+    print(int(json.load(open(sys.argv[1])).get("dashboard_port", 5000)))
+except Exception:
+    print(5000)' "$TOOLKIT_DIR/config/setup.json" 2>/dev/null) || _DASH_PORT=5000
+case "$_DASH_PORT" in ''|*[!0-9]*) _DASH_PORT=5000 ;; esac
+_port_busy() { ss -tln 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${_DASH_PORT}\$"; }
+_own_backend_pids() {
+    local _p _c _w
+    for _p in $(pgrep -f 'backend/app.py' 2>/dev/null); do
+        _c=$(tr '\0' ' ' < "/proc/$_p/cmdline" 2>/dev/null)
+        _w=$(readlink "/proc/$_p/cwd" 2>/dev/null)
+        case "$_c $_w" in *"$TOOLKIT_DIR"*) echo "$_p" ;; esac
+    done
+}
 $SUDO systemctl stop mysterium-toolkit 2>/dev/null || true
 # Wait and handle auto-restart: backend exits with code 1 on SIGTERM which triggers
 # Restart=on-failure after RestartSec (10s). Detect and stop any auto-restart.
@@ -890,22 +707,27 @@ while [ $_wait -lt 20 ]; do
     if systemctl is-active --quiet mysterium-toolkit 2>/dev/null; then
         $SUDO systemctl stop mysterium-toolkit 2>/dev/null || true
     fi
-    if ! ss -tlnp 2>/dev/null | grep -q ':5000 '; then
+    if ! _port_busy; then
         break
     fi
 done
-# Kill any remaining process on port 5000
-_pid=$(ss -tlnp 2>/dev/null | grep ':5000 ' | awk -F'pid=' '{print $2}' | awk -F',' '{print $1}' | head -1 || true)
-if [ -n "$_pid" ] && [ "$_pid" -gt 1 ] 2>/dev/null; then
-    kill -9 "$_pid" 2>/dev/null || true
-    sleep 1
+# A backend of this install started without systemd (start.sh, an earlier
+# update): SIGTERM, then SIGKILL only if it is still there.
+_OWN=$(_own_backend_pids || true)
+if [ -n "$_OWN" ]; then
+    kill $_OWN 2>/dev/null || true
+    sleep 3
+    for _p in $_OWN; do kill -0 "$_p" 2>/dev/null && kill -9 "$_p" 2>/dev/null; done
 fi
-# Wait until port 5000 is actually free (max 15s)
 _port_wait=0
-while ss -tlnp 2>/dev/null | grep -q ':5000 ' && [ $_port_wait -lt 15 ]; do
+while _port_busy && [ $_port_wait -lt 15 ]; do
     sleep 1
     _port_wait=$((_port_wait + 1))
 done
+if _port_busy; then
+    echo -e "  ${YELLOW}⚠ Port ${_DASH_PORT} is still in use by another program — the backend may not start${NC}"
+    echo -e "  ${DIM}    sudo ss -tlnp | grep ':${_DASH_PORT} '${NC}"
+fi
 # An install without autostart has no unit. The stop above still killed the
 # backend that start.sh had launched, so starting only through systemd left the
 # dashboard down after every update, with nothing but "Unit not found" to show
@@ -932,12 +754,27 @@ else
     mkdir -p "$TOOLKIT_DIR/logs"
     _PY_BIN="$TOOLKIT_DIR/venv/bin/python"
     [ -x "$_PY_BIN" ] || _PY_BIN=$(command -v python3 || command -v python)
+    # U3 (v1.4.87): as the operator, never as root. update.sh re-runs itself as
+    # root, and the backend it started here ran as root — writing root-owned
+    # databases the service (as the operator) then could not open.
+    touch "$TOOLKIT_DIR/logs/backend.log" "$TOOLKIT_DIR/logs/backend.console.log"
+    _RUN_AS=()
+    if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+        chown "$SUDO_USER:" "$TOOLKIT_DIR/logs" "$TOOLKIT_DIR/logs/backend.log" "$TOOLKIT_DIR/logs/backend.console.log" 2>/dev/null || true
+        if command -v setpriv >/dev/null 2>&1; then
+            # setpriv execs: $! is the backend itself, which start.sh relies on.
+            _RUN_AS=(setpriv --reuid="$SUDO_USER" --regid="$(id -g "$SUDO_USER")" --init-groups env HOME="$_REAL_HOME")
+        else
+            _RUN_AS=(sudo -u "$SUDO_USER" env HOME="$_REAL_HOME")
+        fi
+    fi
     # No subshell around this: $! inside one reports the subshell's own child,
     # not the backend, and start.sh then reads a PID file pointing at a process
     # that is not the dashboard. update.sh already runs from TOOLKIT_DIR.
     # 9<&-: the backend must not inherit the update lock (v1.4.70), or it would
     # hold it for as long as it runs and refuse every later update.
-    nohup "$_PY_BIN" backend/app.py > "$TOOLKIT_DIR/logs/backend.log" 2>&1 9<&- &
+    # Console output to its own file: the backend writes backend.log itself.
+    nohup "${_RUN_AS[@]}" "$_PY_BIN" backend/app.py > "$TOOLKIT_DIR/logs/backend.console.log" 2>&1 9<&- &
     _NEW_PID=$!
     echo "$_NEW_PID" > "$TOOLKIT_DIR/logs/.backend.pid"
     sleep 5
@@ -946,7 +783,7 @@ else
         echo -e "  ${DIM}    Enable autostart from ./start.sh so it also survives a reboot${NC}"
     else
         rm -f "$TOOLKIT_DIR/logs/.backend.pid"
-        echo -e "  ${RED}✗ Backend failed to start — check: tail -20 $TOOLKIT_DIR/logs/backend.log${NC}"
+        echo -e "  ${RED}✗ Backend failed to start — check: tail -20 $TOOLKIT_DIR/logs/backend.console.log${NC}"
     fi
 fi
 

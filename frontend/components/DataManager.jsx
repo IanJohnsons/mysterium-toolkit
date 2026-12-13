@@ -531,6 +531,96 @@ const DataManagerInner = ({ nodeId, nodeLabel = '', isFleetMode = false, authHea
           }))}
         />
       )}
+
+      <IntegrityLog base={base} authHeaders={authHeaders} />
+    </div>
+  );
+};
+
+// Daily integrity log: one line per day, written by the backend, never edited.
+// Session and consumer counts should only go up; a drop means data was lost.
+// Loaded on demand — most visits never open it.
+const IntegrityLog = ({ base, authHeaders }) => {
+  const [open, setOpen]       = useState(false);
+  const [entries, setEntries] = useState(null);
+  const [note, setNote]       = useState('');
+  const [logError, setLogError] = useState(null);
+  const [busy, setBusy]       = useState(false);
+
+  // Another node selected: forget what was shown for the previous one.
+  useEffect(() => { setOpen(false); setEntries(null); setNote(''); setLogError(null); }, [base]);
+
+  const load = async () => {
+    setBusy(true);
+    try {
+      const res  = await fetch(`${base}/data/integrity-log`, { headers: authHeaders || {} });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data) throw new Error(data?.error || `HTTP ${res.status}`);
+      if (data.error) throw new Error(data.error);
+      setEntries([...(data.entries || [])].reverse().slice(0, 30));
+      setNote(data.note || '');
+      setLogError(null);
+    } catch (err) {
+      setEntries(null);
+      setLogError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggle = () => {
+    const next = !open;
+    setOpen(next);
+    if (next && entries === null) load();
+  };
+
+  return (
+    <div className="p-3 bg-slate-800/40 border border-slate-700/50 rounded-lg text-xs">
+      <button onClick={toggle} className="flex items-center gap-2 text-slate-300 hover:text-white">
+        <Database className="w-3.5 h-3.5" />
+        {open ? 'Hide integrity log' : 'Show integrity log'}
+      </button>
+      {open && (
+        <div className="mt-2 space-y-2">
+          <div className="text-slate-500">
+            One line per day with the totals of the session database. Sessions and consumers
+            should only go up. Include this list when you ask for help with missing history.
+          </div>
+          {busy && <div className="text-slate-500">Loading…</div>}
+          {logError && (
+            <div className="text-amber-400">{'Could not read the integrity log: ' + logError}</div>
+          )}
+          {!busy && !logError && entries && entries.length === 0 && (
+            <div className="text-slate-500">{note || 'No entries yet.'}</div>
+          )}
+          {!busy && entries && entries.length > 0 && (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left">
+                <thead className="text-slate-500">
+                  <tr>
+                    <th className="pr-3 font-normal">Date</th>
+                    <th className="pr-3 font-normal">Sessions</th>
+                    <th className="pr-3 font-normal">Consumers</th>
+                    <th className="pr-3 font-normal">MYST</th>
+                    <th className="font-normal">Damaged rows</th>
+                  </tr>
+                </thead>
+                <tbody className="text-slate-300 font-mono">
+                  {entries.map((e, i) => (
+                    <tr key={e.date || i}>
+                      <td className="pr-3">{e.date || '—'}</td>
+                      <td className="pr-3">{e.total_sessions ?? '—'}</td>
+                      <td className="pr-3">{e.unique_consumers ?? '—'}</td>
+                      <td className="pr-3">{e.tokens_myst_safe ?? '—'}</td>
+                      <td className={e.corrupt_rows > 0 ? 'text-amber-400' : ''}>{e.corrupt_rows ?? '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 };

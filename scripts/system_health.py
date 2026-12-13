@@ -1759,13 +1759,6 @@ class FirewallBackend:
         return count
 
     @staticmethod
-    def _has_legacy_warning():
-        """Check if nft backend warns about legacy tables."""
-        rc, out, err = _priv.read(['iptables-nft', '-L', '-n'])
-        combined = (out or '') + (err or '')
-        return 'legacy tables present' in combined.lower()
-
-    @staticmethod
     def scan():
         result = {
             'name': 'firewall_backend',

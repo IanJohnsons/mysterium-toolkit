@@ -22,82 +22,72 @@ are installing for the first time.
 
 ---
 
-## Install types in detail
+## How setup works
 
-| Type | Installs | Use for |
-|------|----------|---------|
-| **Type 1 — Full** | Backend, web dashboard, CLI, kernel tuning, firewall | Your main node machine — full remote control from any device |
-| **Type 2 — Fleet Master** | Full install plus guided nodes.json setup | Central machine managing multiple remote nodes |
-| **Type 3 — Lightweight** | Backend only, no frontend, no Node.js | Remote node monitored by a fleet master |
+There are no install types (v1.4.87). Setup looks at the node first and goes on from there:
 
-### Type 1 — Full install
+| On this machine | What setup does |
+|---|---|
+| A node is running | Installs the toolkit for it. |
+| A node is installed but stopped or restarting | Says so and offers to start it. It never installs a second node next to it. |
+| No node | Asks: **1** install a node here now, **2** no node here — use this toolkit only to watch other nodes, **3** stop. |
 
-Everything runs on the node machine itself. The dashboard is served from this machine
-on port 5000 and is reachable from any browser, locally or remotely. All control
-actions — restart, settle, health fixes, payment config — run directly here.
+**Choice 1** runs the node installer (`scripts/node_installer.py`, also available on its own and through `./start.sh` → N). It installs the official package and keeps the node as Mysterium ships it. apt's plan is simulated first: when it would install a kernel, a boot loader or a DKMS module, or remove anything, the list is shown and you are asked; Enter means no. When your running kernel already has WireGuard and apt wants a kernel only for the `wireguard` package, the Docker install is offered instead. The package asks you to accept Mysterium's terms itself. Setup then shows NodeUI's address and waits while you finish the onboarding, asks for the NodeUI password and checks that the identity is registered.
 
-### Type 2 — Fleet Master
+**Choice 2** installs the toolkit without the node steps — no UDP range in the firewall, no system settings for a node. `local_node: false` in `config/setup.json` makes the dashboard open in the fleet view, empty until you add nodes with ⊕ Add Node, and it stays there when the last node is removed.
 
-The full toolkit plus fleet management. One dashboard shows every registered node.
-For each remote node the master can read earnings, sessions, quality, traffic and
-system health, and can restart it, trigger settlement, apply and persist health
-fixes, read and write payment config, and manage its data retention.
+**No usable Node.js 18 or npm** (ARMv6: Pi Zero, Pi 1) — setup installs everything except the web dashboard and says so. The toolkit collects everything, has the terminal dashboard, and a fleet master shows it in full.
 
-All remote actions are proxied through the fleet master; a remote node's API key
-stays on the server side and is never sent to the browser.
+### What setup does, in order
 
-### Type 3 — Lightweight
-
-Backend only. No dashboard, no Node.js, minimal memory. It serves `/peer/data` so a
-fleet master can read everything from it. Monitoring and control happen on the master.
-
----
-
-## What setup.sh installs
-
-The installer walks through this itself and explains each step on screen. In short it
-detects your node (and offers to install one if there is none), asks for the install
-type, stops any running toolkit, looks for previous installations and offers to carry
-their data across, installs system tools and Python packages, builds the frontend,
-runs the setup wizard for your keys and preferences, applies kernel tuning and
-firewall rules, installs the systemd service and sudoers entries, and optionally sets
-up fail2ban and Tailscale.
+1. Detects the node (above) and stops a running toolkit.
+2. Looks for previous installations and offers to carry their data across.
+3. On a re-run: **Update this install** keeps the configuration and runs every step below with it; **Start over** deletes `config/setup.json`, `.env`, the venv and the frontend build (tracked data and the fleet list are kept).
+4. Installs system tools after one `apt-get update`, then Node.js and npm (checked separately).
+5. Builds the venv and the frontend as you, not as root.
+6. Runs the setup wizard: the NodeUI password, the dashboard login (toolkit API key or admin + password), optional wallet and Polygonscan key. `toolkit_mode` is derived: a machine with a public address requires a login from every device; at home, devices on your own network do not need one.
+7. Firewall rules: the dashboard port, and the node's UDP range (read from the node's config) when the node runs here. A firewall is never switched on.
+8. Writes the `mysterium-toolkit` service and enables it, installs the privileged helper and the sudoers entry, and the hourly auto-update timer — on every install (one shared definition in `bin/system_units.sh`, also used by `update.sh` and `start.sh`).
+9. Offers the recommended system settings — the same as System Health → Fix All: only what reports a problem is changed, and kept across reboots. Skipped in a container.
+10. Optional fail2ban, TLS and Tailscale.
+11. Hands the whole install to your user, starts the service, checks that it stays up, and prints the address it serves on (scheme, port, LAN and Tailscale address).
 
 System tools it installs when missing: `vnstat`, `ethtool`, `curl`, `iputils-ping`,
 `sqlite3`, `miniupnpc`, `irqbalance`, `conntrack`, and `lm-sensors` on hardware that
 reports temperatures.
 
+### Three secrets
+
+| Name | Where it comes from | Used for |
+|---|---|---|
+| NodeUI password | You choose it in NodeUI's onboarding | The toolkit's login to the node (TequilAPI) |
+| MMN API key | mystnodes.com | Entered in NodeUI only, to claim the node. The toolkit never needs it |
+| Toolkit API key | Setup generates it (or you paste one) | Your dashboard login, and what a fleet master uses to read this toolkit. In `config/setup.json` → `dashboard_api_key` |
+
 ## Fleet Mode
 
 Each node runs its own toolkit backend. The fleet master reads data from each node over HTTP using its API key. Data is never mixed between nodes.
 
-Run the master on the machine with a stable public address — usually a VPS. Nodes at home sit behind a router and a changing IP address, which makes them awkward to reach from outside.
+Any toolkit can be the master: the one where you add nodes. A machine without a node of its own can be one too (setup, choice 2).
 
 **Transport security:** the master polls each node at the address in `toolkit_url`. When that address is `http://` and the traffic crosses the internet, the node's data and its API key are sent in clear text. Either enable [TLS](#tls-https), or place the fleet on a private network such as WireGuard or Tailscale.
 
 ### Setup
 
-1. Install the toolkit on each node — Type 1 for full local access, Type 3 for lightweight remote-only
-2. Find each node's API key in `config/setup.json` → `dashboard_api_key`
-3. Ensure port 5000 is reachable from the fleet master (port forward if behind NAT)
-4. Create `config/nodes.json` on the fleet master machine:
+1. Install the toolkit on every node machine (`sudo ./setup.sh`).
+2. Open the dashboard of the machine you want as your control screen and use **⊕ Add Node**: the other machine's toolkit address (`http://IP:5000`; just the IP works) and its toolkit API key. **⚡ Test Connection** checks both before you save.
+3. Reach the other machines over your LAN or Tailscale — not through a router port forward.
+
+The fleet list is stored in `config/nodes.json` on the master. Editing it by hand works too:
 
 ```json
 {
   "nodes": [
     {
-      "id": "vps",
-      "label": "My VPS Node",
-      "url": "http://localhost:4050",
-      "toolkit_url": "http://localhost:5000",
-      "toolkit_api_key": "VPS_API_KEY_HERE"
-    },
-    {
       "id": "home",
       "label": "Home Node",
-      "url": "http://YOUR_HOME_IP:4050",
-      "toolkit_url": "http://YOUR_HOME_IP:5000",
-      "toolkit_api_key": "HOME_API_KEY_HERE"
+      "toolkit_url": "http://192.168.1.20:5000",
+      "toolkit_api_key": "HOME_TOOLKIT_API_KEY"
     }
   ]
 }
@@ -109,7 +99,7 @@ Polling: the master asks all nodes at the same time — ten at once by default, 
 
 Session lists travel only for nodes someone is looking at (v1.4.67). Each round, a node whose page has been open in the last 30 seconds gets the full poll; every other node gets a summary without its session lists — about a tenth of the size, with the same status, counts and earnings, so the fleet overview and its totals update exactly as before. Opening a node's page fetches its lists straight away. A node running a toolkit older than v1.4.67 does not know the summary and keeps answering with the full poll.
 
-Since v1.4.68 this goes one step further: the session lists are fetched only while the **Tunnels & Sessions** panel is open, on a node's own dashboard and in the fleet. With the panel closed the dashboard asks `/metrics?lists=0` or `/fleet/node/<id>?lists=0`, and a fleet master no longer counts that node as being looked at, so it keeps polling it with the summary. Opening the panel fetches the lists at once. The dashboard also stops polling while its tab is hidden — a background tab, or a phone with the screen off — and polls at once when it is shown again. The CLI and any client that does not send `lists=0` get the full answer as before.
+Since v1.4.68 this goes one step further: the session lists are fetched only while the **Clients & Tunnels** panel is open, on a node's own dashboard and in the fleet. With the panel closed the dashboard asks `/metrics?lists=0` or `/fleet/node/<id>?lists=0`, and a fleet master no longer counts that node as being looked at, so it keeps polling it with the summary. Opening the panel fetches the lists at once. The dashboard also stops polling while its tab is hidden — a background tab, or a phone with the screen off — and polls at once when it is shown again. The CLI and any client that does not send `lists=0` get the full answer as before.
 
 Each node reports its own update status — whether its branch has a newer version — so the **↑ Update** badge on a card always refers to that node's branch.
 
@@ -219,7 +209,7 @@ TequilAPI is on **port 4449**. The `-p 4449:4449` flag exposes it to the host �
 
 The backend always runs as your normal user, never as root. Everything the dashboard changes as root goes through one helper, `bin/toolkit-helper.sh`, installed root-owned to `/usr/local/lib/mysterium-toolkit/toolkit-helper`. It has a closed list of actions, checks every argument and builds every file it writes itself; the dashboard passes names and numbers, never a command line, a path or file content. The copy in the repository is not the one sudo runs.
 
-Since v1.4.64, `setup.sh` and `update.sh` write `/etc/sudoers.d/mysterium-toolkit` with three passwordless entries and nothing else:
+`setup.sh` and `update.sh` write `/etc/sudoers.d/mysterium-toolkit` with three passwordless entries and nothing else — setup on every install since v1.4.87, before that only when a service already existed:
 
 | Command | Purpose |
 |---------|---------|
@@ -239,7 +229,7 @@ To regenerate after an update: `./update.sh`
 
 ## Kernel Tuning
 
-Applied automatically during setup when the node runs on the same machine. Skipped in remote mode and Type 3. Persisted to `/etc/sysctl.d/99-mysterium-node.conf`.
+Offered during setup when the node runs on the same machine (not in a container): the same as System Health → Fix All, so only what reports a problem changes. Until v1.4.87 setup printed "applied" here without changing anything. Persisted to `/etc/sysctl.d/99-mysterium-node.conf`.
 
 | Parameter | Value | Effect |
 |-----------|-------|--------|
@@ -279,9 +269,9 @@ firewalld → iptables (with active rules) → ufw → nftables → iptables-leg
 
 Based on active rules, not binary presence.
 
-### Ports opened — Type 1 / Type 2 (local installs)
+### Ports opened
 
-This table applies when the toolkit runs on the node machine (`toolkit_mode=local`). Remote / fleet-slave installs (`toolkit_mode=remote`) open **only** port 5000.
+The dashboard port is always opened. The node's UDP range is opened when the node runs on this machine; a toolkit set up without a node of its own (setup, choice 2) opens only the dashboard port.
 
 | Port | Protocol | Service |
 |------|----------|---------|
@@ -291,14 +281,12 @@ This table applies when the toolkit runs on the node machine (`toolkit_mode=loca
 **Not opened, by design:**
 
 - **4050/tcp (TequilAPI)** — used by the toolkit on localhost only; never exposed to the network.
-- **4449/tcp (Node UI)** — intentionally left closed to the internet for security. The Mysterium Node UI stays reachable on localhost and your LAN; open it yourself only if you knowingly want remote access to it.
+- **4449/tcp (NodeUI)** — not opened. NodeUI is at `http://<machine>:4449` on your LAN; on a VPS use an SSH tunnel (`ssh -L 4449:127.0.0.1:4449 user@server`, then `http://localhost:4449`).
 - **1194 (OpenVPN) / 51820 (WireGuard)** — not used; Mysterium runs WireGuard over the UDP range above via NAT hole punching. The toolkit can remove these if an older install left them open (Security tab).
 
 **One port the toolkit does not control:** the Mysterium node runs an SSDP service for local network discovery, and it binds to a random high TCP port chosen by the operating system — a different number after every restart. It serves a small device description so a Mysterium app on the same LAN can find the node. On a VPS it has no purpose; disable it with `--local-service-discovery=false` in the node's startup options if you would rather not have it listening. It is unrelated to earnings either way.
 
 Note also that the node's own Web UI binds to localhost **and the machine's LAN address** when `ui.address` is left empty, which is the default. On a VPS that LAN address is the public IP, so port 4449 is listening publicly even though the firewall keeps it closed. Set `--ui.address=127.0.0.1` if you want it bound to loopback only.
-
-> **Type 3:** firewall configuration is skipped — the node machine manages its own rules. Run setup on the node machine to apply them there.
 
 Rules are persisted automatically:
 
@@ -527,15 +515,14 @@ Once saved via the dashboard, the daily prune deletes rows older than your chose
 | | Details |
 |-|---------|
 | Python | 3.8 or newer |
-| Node.js | 18 or newer (Type 1 / 2 only) |
+| Node.js | 18 or newer with npm, for the web dashboard (setup installs both) |
 | Architectures | x86_64 · amd64 · aarch64 / arm64 · armv7l / armhf |
-| Distros | Debian · Ubuntu · Parrot OS · Fedora · Arch Linux · Alpine |
+| Distros | Debian · Ubuntu · Raspberry Pi OS · Parrot OS (tested); Fedora · Arch Linux (node through Docker). Without systemd (Alpine) there is no service or auto-update: start with `./start.sh` |
 | Environments | Bare metal · Docker · LXC · Proxmox · KVM VPS · Raspberry Pi |
 | Firewall | firewalld · ufw · nftables · iptables-nft · iptables-legacy |
 
-**armv6 (Pi Zero, Pi 1)** has no Node.js 18 build, so there is no dashboard on those
-boards. The installer says so and skips the step. Type 3 works — the node reports to a
-fleet master that renders the screen.
+**armv6 (Pi Zero, Pi 1)** has no Node.js 18 build, so there is no web dashboard on those
+boards. Setup says so and installs everything else; a fleet master shows the node in full.
 
 **`provider_tunnel_ip` (node 1.39.0)** appears in the node's connection contract
 (`tequilapi/contract/connection.go`), which describes an outgoing connection made by a
@@ -616,7 +603,7 @@ The Status page shows the same observed-active consumers as the web UI — the r
 
 ## Re-install on existing machine
 
-If you run `setup.sh` on a machine that already has a configured toolkit, it detects the existing `config/setup.json` and asks whether to keep it. Choosing yes skips the entire setup wizard — your settings are preserved and databases are migrated automatically.
+Run `sudo ./setup.sh` again on a machine with a toolkit and it offers **Update this install** (keeps the configuration, runs every other step — service, helper, sudoers, timer, firewall — and starts the toolkit) or **Start over** (deletes `config/setup.json`, `.env`, the venv and the frontend build; tracked data and the fleet list stay).
 
 ---
 
@@ -624,11 +611,7 @@ If you run `setup.sh` on a machine that already has a configured toolkit, it det
 
 ## Autostart
 
-Open `./start.sh` → option 8 — **Autostart on Boot** (Type 1/2) or option 6 (Type 3).
-
-Installs a systemd service that starts automatically at boot, after the Mysterium node service, and restarts on crash. Works on laptops and headless VPS servers — no login required.
-
-> **Type 3 (lightweight) nodes:** start the backend manually first via `./start.sh` → option 1 and verify it runs, then activate autostart via option 6. The systemd service needs the venv and config to exist before it can start at boot.
+Setup installs and enables the `mysterium-toolkit` service: it starts at boot, after the Mysterium node service, and restarts on a crash. `./start.sh` → **Autostart on Boot** switches it off and on.
 
 ```bash
 sudo systemctl status mysterium-toolkit
@@ -640,6 +623,8 @@ The toolkit writes its own log to `logs/backend.log`, rotated at 10 MB with thre
 backups. That file is where the application's own messages go — database repairs,
 fleet reloads, configuration warnings. `journalctl` shows what systemd captured
 around the service, which on most installs is little more than sudo entries, so
-start with the log file.
+start with the log file. A backend started without the service (`./start.sh`, or
+`update.sh` on an install without the service) writes its console output — start-up
+errors included — to `logs/backend.console.log`.
 
 ---

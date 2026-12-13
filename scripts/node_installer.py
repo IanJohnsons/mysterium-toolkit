@@ -57,15 +57,16 @@ def ask(prompt, options=None, default=None):
                     return choice
                 print(f"  {YELLOW}⚠ Enter one of: {', '.join(options)}{NC}")
             except (KeyboardInterrupt, EOFError):
+                # v1.4.87: exit 1. Exit 0 told setup.sh a node had been installed.
                 print()
-                sys.exit(0)
+                sys.exit(1)
     else:
         try:
             val = input(f"  {CYAN}{prompt}{NC} ").strip()
             return val if val else (default or '')
         except (KeyboardInterrupt, EOFError):
             print()
-            sys.exit(0)
+            sys.exit(1)
 
 def run(cmd, timeout=60, check=False, capture=False, env=None):
     """Run a shell command. Returns (returncode, stdout)."""
@@ -98,6 +99,57 @@ def sudo(cmd):
         return 'sudo ' + cmd
     return cmd
 
+def _service_active(wait=20):
+    """True once mysterium-node is active, polling up to `wait` seconds. An install
+    counts as done only then (v1.4.87): a package that installed but whose node
+    does not run is not a working node."""
+    deadline = time.time() + wait
+    while True:
+        rc, _ = run(['systemctl', 'is-active', 'mysterium-node'], capture=True)
+        if rc == 0:
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(2)
+
+
+def node_package_installed():
+    """Detail string when the node is installed but not running, else None.
+    v1.4.87: a stopped or restarting node used to read as "no node" and the
+    installer offered to install a second one."""
+    rc, out = run(['systemctl', 'list-unit-files', 'mysterium-node.service', '--no-legend'],
+                  capture=True)
+    if rc == 0 and out.strip().startswith('mysterium-node.service'):
+        rc2, state = run(['systemctl', 'is-active', 'mysterium-node'], capture=True)
+        return f"mysterium-node service is installed but {state or 'not running'}"
+    if shutil.which('dpkg-query'):
+        rc, out = run(['dpkg-query', '-W', '-f=${Status}', 'myst'], capture=True)
+        if rc == 0 and 'install ok installed' in out:
+            return "the myst package is installed, but no mysterium-node service was found"
+    return None
+
+
+def node_arch():
+    """The node's .deb architecture for this system, or None when there is none.
+    v1.4.87: from dpkg, not the kernel — a 64-bit kernel with a 32-bit userland
+    reports aarch64 but needs armhf — and an unknown machine is no longer
+    treated as amd64. Raspbian on an ARMv6 board reports armhf but needs the
+    separate armv6l build."""
+    import platform
+    machine = platform.machine().lower()
+    arch = ''
+    if shutil.which('dpkg'):
+        rc, out = run(['dpkg', '--print-architecture'], capture=True)
+        if rc == 0:
+            arch = out.strip()
+    if not arch:
+        arch = {'x86_64': 'amd64', 'aarch64': 'arm64', 'arm64': 'arm64',
+                'armv7l': 'armhf', 'armv6l': 'armhf'}.get(machine, '')
+    if arch == 'armhf' and machine == 'armv6l':
+        return 'armv6l'
+    return arch if arch in ('amd64', 'arm64', 'armhf') else None
+
+
 # v1.4.79: packages an install may only touch with the operator's consent. On a
 # Parrot test machine `dpkg -i` + `apt-get install -f -y` satisfied the node's
 # `wireguard` dependency by installing the realtime kernel, which changed the
@@ -126,6 +178,28 @@ def _risky_changes(inst, remv):
     """Kernel or boot packages to be installed, plus every removal."""
     risky = [p for p in inst if p.startswith(_RISKY_PREFIXES) or p.endswith('-dkms')]
     return risky, list(remv)
+
+
+# Set by apt_install_deb when the only system change apt wanted was a kernel,
+# pulled in by the `wireguard` package although the running kernel already
+# has WireGuard (v1.4.87). main() then offers the Docker install, which needs
+# no kernel package.
+_KERNEL_ONLY_FOR_WIREGUARD = False
+
+
+def kernel_has_wireguard():
+    """True when the running kernel has WireGuard built in or as a module."""
+    rel = os.uname().release
+    if Path('/sys/module/wireguard').exists():
+        return True
+    for f in ('modules.builtin', 'modules.dep'):
+        try:
+            if 'wireguard' in Path(f'/lib/modules/{rel}/{f}').read_text(errors='ignore'):
+                return True
+        except OSError:
+            continue
+    rc, _ = run(['modinfo', 'wireguard'], capture=True)
+    return rc == 0
 
 
 def apt_install_deb(deb_path):
@@ -166,16 +240,33 @@ def apt_install_deb(deb_path):
         print()
         c(CYAN, '·', "A new kernel or boot loader can change what your machine boots into.")
         c(CYAN, '·', f"Your running kernel: {os.uname().release}")
-        c(CYAN, '·', "If unsure, answer N and ask for help — nothing will be changed.")
+        kernel_only = (not removals and all(p.startswith(('linux-image', 'linux-modules')) for p in risky))
+        if kernel_only and kernel_has_wireguard():
+            c(CYAN, '·', "Your running kernel already has WireGuard. apt wants a kernel only")
+            c(CYAN, '·', "because the 'wireguard' package asks for one when the running")
+            c(CYAN, '·', "kernel did not come from this distribution's own kernel packages.")
+            c(CYAN, '·', "Answer N to keep your kernel: the Docker install is offered next.")
+        else:
+            c(CYAN, '·', "If unsure, answer N and ask for help — nothing will be changed.")
         val = ask("Install anyway? [y/N]:", options=['y', 'Y', 'n', 'N', ''], default='n')
         if val.lower() != 'y':
+            global _KERNEL_ONLY_FOR_WIREGUARD
+            _KERNEL_ONLY_FOR_WIREGUARD = kernel_only and kernel_has_wireguard()
             c(YELLOW, '⚠', "Node install cancelled — your system was not changed.")
             return False
 
+    # N9 (v1.4.87): the package asks for this itself, in a dialog that appeared
+    # without warning in the middle of the apt output. Say it first; the answer
+    # stays the operator's.
+    c(CYAN, '·', "The node package asks you to accept Mysterium's terms and conditions")
+    c(CYAN, '·', "during the install (a text or blue dialog). Read them and answer yes")
+    c(CYAN, '·', "to continue — no answers the install off.")
     c(CYAN, '→', "Installing the node package (this can take a few minutes)...")
     rc, _ = run(sudo(f"apt-get {_APT_LOCK} install -y --no-install-recommends '{deb}'"), timeout=None)
     if rc != 0:
         c(RED, '✗', "Package install failed — see the apt output above.")
+        c(CYAN, '·', "When apt says a package was left unconfigured, fix the cause it names,")
+        c(CYAN, '·', "then finish with: sudo dpkg --configure -a")
         return False
     c(GREEN, '✓', "Node package installed.")
     return True
@@ -297,9 +388,8 @@ def detect_node():
                 return True, 'process', f'Process: {line[:60]}'
 
     try:
-        import urllib.request
-        urllib.request.urlopen('http://localhost:4449/healthcheck', timeout=2)
-        return True, 'api', 'TequilAPI responding on port 4449'
+        urllib.request.urlopen('http://127.0.0.1:4050/healthcheck', timeout=2)
+        return True, 'api', 'TequilAPI responding on port 4050'
     except Exception:
         pass
 
@@ -356,26 +446,15 @@ def install_apt(distro):
     return _install_deb_direct()
 
 
-def _install_apt_modern(distro):
-    """Stub — redirects to direct .deb install (Debian 12/13 has no working Mysterium PPA)."""
-    return _install_deb_direct()
-
-
 def _install_deb_direct():
     """Download latest .deb directly from GitHub releases — auto-detects architecture."""
-    import urllib.request, json, os, tempfile, platform
-
-    # Detect architecture
-    machine = platform.machine().lower()
-    arch_map = {
-        'x86_64': 'amd64',
-        'aarch64': 'arm64',
-        'arm64': 'arm64',
-        'armv7l': 'armhf',
-        'armv6l': 'armv6l',
-    }
-    arch = arch_map.get(machine, 'amd64')
-    c(CYAN, '·', f"Architecture: {machine} → {arch}")
+    arch = node_arch()
+    if not arch:
+        import platform
+        c(RED, '✗', f"No Mysterium .deb exists for this system ({platform.machine()}).")
+        c(CYAN, '·', "Use the Docker install, or see https://github.com/mysteriumnetwork/node/releases")
+        return False
+    c(CYAN, '·', f"Architecture: {arch}")
     c(CYAN, '·', "Fetching latest release from GitHub...")
 
     try:
@@ -401,7 +480,8 @@ def _install_deb_direct():
             c(CYAN, '·', f"Check manually: https://github.com/mysteriumnetwork/node/releases")
             return False
 
-        tmp = tempfile.mktemp(suffix='.deb')
+        fd, tmp = tempfile.mkstemp(suffix='.deb')
+        os.close(fd)
         c(CYAN, '·', f"Downloading {deb_url} ...")
         rc, _ = run(f"curl -fsSL '{deb_url}' -o {tmp}", timeout=120)
         if rc != 0:
@@ -420,38 +500,40 @@ def _install_deb_direct():
         # /root/.mysterium, until the timeout kills it. The package's own unit
         # already passes --agreed-terms-and-conditions and post-install starts it.
         run(sudo("systemctl enable --now mysterium-node"), timeout=15)
-        time.sleep(3)
-
-        rc, _ = run(['systemctl', 'is-active', 'mysterium-node'], capture=True)
-        return rc == 0
+        if not _service_active():
+            c(RED, '✗', "The package is installed, but the node did not start.")
+            c(CYAN, '·', "Check: sudo journalctl -u mysterium-node -n 30 --no-pager")
+            return False
+        _note_updater()
+        return True
 
     except Exception as e:
         c(RED, '✗', f"Direct .deb install failed: {e}")
         return False
 
 
-def install_apt_manual(distro):
-    """Manual apt install step by step."""
-    header("Manual APT Install")
-
-    steps = [
-        ("Install dependencies", sudo("apt-get install -y curl gnupg")),
-        ("Add GPG key", "curl -fsSL https://raw.githubusercontent.com/mysteriumnetwork/node/master/install.sh | sudo bash"),
-    ]
-
-    c(CYAN, '·', "Running manual install...")
-    # v1.4.79: no time limits — a timeout here left dpkg running behind the installer.
-    rc, _ = run(sudo(f"apt-get {_APT_LOCK} update -qq"), timeout=None)
-    rc, _ = run(sudo(f"apt-get {_APT_LOCK} install -y curl"), timeout=None)
-    rc, _ = run(
-        "curl -sSf https://raw.githubusercontent.com/mysteriumnetwork/node/master/install.sh | sudo bash",
-        timeout=None
-    )
-    if rc == 0:
-        c(GREEN, '✓', "Install complete.")
-        return True
-    c(RED, '✗', "Manual install failed.")
-    return False
+def _note_updater():
+    """T15 (v1.4.87): the package enables myst-updater, which installs updates
+    only from Mysterium's Ubuntu PPA. A .deb installed without that repository
+    leaves an updater that fails on every run. Say so; change nothing."""
+    try:
+        found = False
+        for p in [Path('/etc/apt/sources.list')] + list(Path('/etc/apt/sources.list.d').glob('*')):
+            try:
+                if 'mysteriumnetwork' in p.read_text(errors='ignore'):
+                    found = True
+                    break
+            except OSError:
+                continue
+        if found:
+            return
+    except Exception:
+        return
+    print()
+    c(YELLOW, '⚠', "The node's own updater (myst-updater) installs updates only from")
+    c(CYAN, '·', "Mysterium's Ubuntu PPA, which this system does not use. It will log a")
+    c(CYAN, '·', "failure on each run and the node will not update itself.")
+    c(CYAN, '·', "Update the node from the toolkit dashboard (Node → Update) instead.")
 
 
 def install_docker():
@@ -581,9 +663,13 @@ def install_script():
         env=_container_env() if ctype else None
     )
     if rc == 0:
-        c(GREEN, '✓', "Install complete.")
         run(sudo("systemctl enable --now mysterium-node"))
-        return True
+        if _service_active():
+            c(GREEN, '✓', "Install complete — the node is running.")
+            return True
+        c(RED, '✗', "The script finished, but the node is not running.")
+        c(CYAN, '·', "Check: sudo journalctl -u mysterium-node -n 30 --no-pager")
+        return False
     c(RED, '✗', "Install script failed. Check your internet connection or try Docker install.")
     return False
 
@@ -647,13 +733,13 @@ def install_deb_manual():
             return False
 
         run(sudo("systemctl enable --now mysterium-node"))
-        time.sleep(3)
-        rc, _ = run(['systemctl', 'is-active', 'mysterium-node'], capture=True)
-        if rc == 0:
+        if _service_active():
             c(GREEN, '✓', "Node installed and running!")
+            _note_updater()
             return True
-        c(YELLOW, '⚠', "Installed. Check: sudo systemctl status mysterium-node")
-        return True
+        c(RED, '✗', "Installed, but the node did not start.")
+        c(CYAN, '·', "Check: sudo journalctl -u mysterium-node -n 30 --no-pager")
+        return False
 
 
 def install_arch():
@@ -674,8 +760,11 @@ def install_arch():
             rc, _ = run(f"{helper} -S --noconfirm mysterium-node", timeout=300)
             if rc == 0:
                 run(sudo("systemctl enable --now mysterium-node"))
-                c(GREEN, '✓', "Installed from AUR!")
-                return True
+                if _service_active():
+                    c(GREEN, '✓', "Installed from AUR — the node is running.")
+                    return True
+                c(RED, '✗', "Installed from AUR, but the node did not start.")
+                return False
     else:
         c(YELLOW, '⚠', "No AUR helper found (yay/paru).")
 
@@ -702,7 +791,19 @@ def main(args=None):
                         help='Jump directly to install method selection')
     parser.add_argument('--method', choices=['apt', 'docker', 'script', 'deb'],
                         help='Skip method selection')
+    parser.add_argument('--detect', action='store_true',
+                        help='Print running, stopped or none and exit (used by setup.sh)')
     opts = parser.parse_args(args)
+
+    if opts.detect:
+        # v1.4.87: one detection for setup.sh and the installer alike.
+        running, method, detail = detect_node()
+        if running:
+            print(f"running\t{detail}")
+        else:
+            stopped = node_package_installed()
+            print(f"stopped\t{stopped}" if stopped else "none\t")
+        return True
 
     header("Mysterium Node Installer")
 
@@ -723,54 +824,75 @@ def main(args=None):
                   options=['y', 'Y', 'n', 'N', ''], default='n')
         if val.lower() != 'y':
             return True
+    else:
+        # N2 (v1.4.87): installed but stopped or restarting is not "no node".
+        stopped = node_package_installed()
+        if stopped:
+            c(YELLOW, '⚠', f"A Mysterium node is installed but not running: {stopped}.")
+            c(CYAN, '·', "Installing again would not fix that. Start it and look at its log:")
+            c(CYAN, '·', "  sudo systemctl start mysterium-node")
+            c(CYAN, '·', "  sudo journalctl -u mysterium-node -n 30 --no-pager")
+            print()
+            val = ask("Start the node now? [Y/n]:", options=['y', 'Y', 'n', 'N', ''], default='y')
+            if val.lower() == 'n':
+                return False
+            run(sudo(['systemctl', 'start', 'mysterium-node']), timeout=30)
+            if _service_active():
+                c(GREEN, '✓', "The node is running.")
+                return True
+            c(RED, '✗', "The node did not start — its log above or in journalctl says why.")
+            return False
 
-    # Method selection
-    print(f"  {BOLD}Choose installation method:{NC}")
-    print()
+    # Method selection. With --method the menu is not shown (N22, v1.4.87):
+    # it was printed and then ignored.
+    show_menu = not opts.method
+    _p = print if show_menu else (lambda *a, **k: None)
+    _p(f"  {BOLD}Choose installation method:{NC}")
+    _p()
 
     options = {}
     num = 1
 
     # Recommended method per distro
     if pkg == 'apt':
-        print(f"  {CYAN}{num}{NC}. {BOLD}APT install{NC} (recommended for {distro['pretty']})")
-        print(f"     Adds Mysterium repository and installs via apt")
+        _p(f"  {CYAN}{num}{NC}. {BOLD}APT install{NC} (recommended for {distro['pretty']})")
+        _p(f"     Installs the official Mysterium package with apt")
         options[str(num)] = ('apt', False)
         num += 1
     elif pkg in ('dnf', 'yum'):
         # v1.4.83: Mysterium publishes no RPM packages and its install script is
         # for Debian/Ubuntu only, so the old DNF option could only fail.
-        print(f"  {CYAN}{num}{NC}. {BOLD}Docker install{NC} (recommended for {distro['pretty']})")
-        print(f"     Mysterium publishes no RPM packages — Docker is the official route here")
+        _p(f"  {CYAN}{num}{NC}. {BOLD}Docker install{NC} (recommended for {distro['pretty']})")
+        _p(f"     Mysterium publishes no RPM packages — Docker is the official route here")
         options[str(num)] = ('docker', False)
         num += 1
     elif pkg == 'pacman':
-        print(f"  {CYAN}{num}{NC}. {BOLD}AUR install{NC} (recommended for Arch)")
+        _p(f"  {CYAN}{num}{NC}. {BOLD}AUR install{NC} (recommended for Arch)")
         options[str(num)] = ('arch', False)
         num += 1
     elif pkg == 'apk':
-        print(f"  {CYAN}{num}{NC}. {BOLD}Docker install{NC} (recommended for Alpine)")
+        _p(f"  {CYAN}{num}{NC}. {BOLD}Docker install{NC} (recommended for Alpine)")
         options[str(num)] = ('docker', False)
         num += 1
 
-    print(f"  {CYAN}{num}{NC}. {BOLD}Docker install{NC} — works on any Linux")
-    print(f"     Runs node in a container (isolated, easy to update)")
+    _p(f"  {CYAN}{num}{NC}. {BOLD}Docker install{NC} — works on any Linux")
+    _p(f"     Runs node in a container (isolated, easy to update)")
     options[str(num)] = ('docker', True)
     num += 1
 
     if pkg == 'apt':
-        print(f"  {CYAN}{num}{NC}. {BOLD}Manual .deb{NC} — download and install specific version")
+        _p(f"  {CYAN}{num}{NC}. {BOLD}Manual .deb{NC} — download and install specific version")
         options[str(num)] = ('deb', False)
         num += 1
 
     if pkg == 'apt':
-        print(f"  {CYAN}{num}{NC}. {BOLD}Official script{NC} — curl | bash (Debian / Ubuntu)")
+        _p(f"  {CYAN}{num}{NC}. {BOLD}Official script{NC} — curl | bash (Debian / Ubuntu)")
         options[str(num)] = ('script', False)
         num += 1
 
-    print(f"  {CYAN}0{NC}. Cancel")
+    _p(f"  {CYAN}0{NC}. Cancel")
     options['0'] = ('cancel', False)
-    print()
+    _p()
 
     if opts.method:
         method_key = opts.method
@@ -785,10 +907,22 @@ def main(args=None):
     # Run chosen installer
     if method_key == 'apt':
         success = install_apt(distro)
+        if not success and _KERNEL_ONLY_FOR_WIREGUARD:
+            print()
+            val = ask("Install the node with Docker instead (no kernel change)? [Y/n]:",
+                      options=['y', 'Y', 'n', 'N', ''], default='y')
+            if val.lower() != 'n':
+                success = install_docker()
     elif method_key == 'docker':
         success = install_docker()
     elif method_key == 'deb':
         success = install_deb_manual()
+        if not success and _KERNEL_ONLY_FOR_WIREGUARD:
+            print()
+            val = ask("Install the node with Docker instead (no kernel change)? [Y/n]:",
+                      options=['y', 'Y', 'n', 'N', ''], default='y')
+            if val.lower() != 'n':
+                success = install_docker()
     elif method_key == 'script':
         success = install_script()
     elif method_key == 'arch':
@@ -815,7 +949,8 @@ def main(args=None):
         c(CYAN, '·', "     • Remote / VPS:     open an SSH tunnel first, then use localhost:")
         c(CYAN, '·', "         ssh -L 4449:127.0.0.1:4449 USER@THIS_SERVER_IP")
         c(CYAN, '·', "       then open http://localhost:4449 on your own computer.")
-        c(CYAN, '·', "     (Port 4449 is not exposed to the internet, by design.)")
+        c(CYAN, '·', "     NodeUI listens on this machine's own network address. On a VPS,")
+        c(CYAN, '·', "     keep port 4449 closed in the firewall and use the SSH tunnel.")
         print()
         c(CYAN, '·', "  2. Follow the onboarding: accept the Terms & Conditions and")
         c(CYAN, '·', "     choose your own node password (it replaces the default)")

@@ -30,14 +30,13 @@ Safe by design:
 """
 
 import os
-import sys
 import json
 import shutil
 import zipfile
 import argparse
 from pathlib import Path
 from datetime import datetime
-from typing import Optional, List, Dict
+from typing import List, Dict
 
 # ── Colours ───────────────────────────────────────────────────────────────────
 R = '\033[0;31m'
@@ -125,14 +124,6 @@ FINGERPRINTS = [
     'bin/setup.sh',
 ]
 
-def _is_toolkit_dir(path: Path) -> bool:
-    """Return True if path looks like a Mysterium toolkit installation."""
-    if not path.is_dir():
-        return False
-    hits = sum(1 for f in FINGERPRINTS if (path / f).exists())
-    return hits >= 2
-
-
 def _toolkit_version(path: Path) -> str:
     vf = path / 'VERSION'
     if vf.exists():
@@ -154,66 +145,6 @@ def _toolkit_mtime(path: Path) -> float:
 
 
 # ── Search for previous toolkit installs ──────────────────────────────────────
-def _get_search_roots(current_dir: Path) -> list:
-    """
-    Build search roots at runtime — not at import time.
-    Derives the real home dir from current_dir, the USER env var,
-    and /etc/passwd as fallbacks, so it works regardless of how the
-    script is invoked (sudo, su, direct, from setup.sh, etc.)
-    """
-    candidates = set()
-
-    # 1. Derive from current_dir itself — most reliable: the install's
-    #    parent and grandparent cover the common ~/Github/toolkit-vX.Y.Z layout
-    candidates.add(current_dir.parent)          # e.g. ~/Github
-    candidates.add(current_dir.parent.parent)   # e.g. ~
-
-    # 2. The real user (not root even if running via sudo)
-    real_user = os.environ.get('SUDO_USER') or os.environ.get('USER') or os.environ.get('LOGNAME')
-    if real_user and real_user != 'root':
-        # Only scan /home/<user> — never /root (permission denied for non-root)
-        user_home = Path('/home') / real_user
-        for base in [user_home,
-                     user_home / 'Github',
-                     user_home / 'github',
-                     user_home / 'projects',
-                     user_home / 'Projects']:
-            candidates.add(base)
-
-    # 3. Standard fallbacks — home() is safe, /root is NOT added unless we are root
-    try:
-        home = Path.home()
-        candidates.add(home)
-        candidates.add(home / 'Github')
-        candidates.add(home / 'github')
-        candidates.add(home / 'projects')
-        candidates.add(home / 'Projects')
-    except Exception:
-        pass
-
-    candidates.add(Path('/opt'))
-    candidates.add(Path('/srv'))
-
-    # Also check common toolkit locations inside hidden dirs
-    # (e.g. ~/.local/share is hidden but toolkits may be installed there via file manager)
-    try:
-        home = Path.home()
-        candidates.add(home / '.local' / 'share' / 'Trash' / 'files')
-    except Exception:
-        pass
-    if real_user and real_user != 'root':
-        user_home = Path('/home') / real_user
-        candidates.add(user_home / '.local' / 'share' / 'Trash' / 'files')
-
-    # Safe exists() check — PermissionError means "exists but not readable" → skip it
-    def _safe_exists(p):
-        try:
-            return p.exists()
-        except (PermissionError, OSError):
-            return False
-
-    return [p for p in candidates if _safe_exists(p)]
-
 def _find_data_by_filename(current_dir: Path) -> List[Dict]:
     """Fallback: scan sibling dirs for known data filenames regardless of toolkit structure."""
     found = []
@@ -760,32 +691,7 @@ def _print_results(results: Dict[str, str]):
             print(f"  • {name}: {status}")
 
 
-def _describe_source(install: Dict) -> str:
-    ts = datetime.fromtimestamp(install['mtime']).strftime('%Y-%m-%d %H:%M') if install['mtime'] else '?'
-    return f"{install['path']}  {D}[v{install['version']} · last data: {ts}]{N}"
-
-
 # ── Export helper (for the export-to-zip feature) ─────────────────────────────
-def export_data_zip(src_dir: Path, zip_out: Path) -> bool:
-    """
-    Create a portable backup zip of all data files from src_dir.
-    The zip extracts as config/earnings_history.json etc. (flat).
-    """
-    files_added = 0
-    try:
-        zip_out.parent.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(zip_out, 'w', zipfile.ZIP_DEFLATED) as zf:
-            for df in DATA_FILES:
-                fp = src_dir / df['relpath']
-                if fp.exists():
-                    zf.write(fp, f"config/{df['name']}")
-                    files_added += 1
-        return files_added > 0
-    except Exception as e:
-        _c(R, '✗', f"Export failed: {e}")
-        return False
-
-
 # ── Main flow ──────────────────────────────────────────────────────────────────
 def run(args):
     current_dir = Path(args.dest or os.getcwd()).resolve()
