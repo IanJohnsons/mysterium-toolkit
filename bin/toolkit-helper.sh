@@ -315,6 +315,15 @@ daemon-reload)
     [ $# -eq 0 ] || refuse "usage: daemon-reload"
     systemctl daemon-reload; done_rc $? ;;
 
+update-start)                            # v1.4.89: the dashboard's Update button
+    # Starts the auto-update service now — the same unit the hourly timer starts,
+    # so the update runs in its own cgroup, outside the toolkit service it stops.
+    # --no-block: the caller is that service; it must not wait for its own stop.
+    [ $# -eq 0 ] || refuse "usage: update-start"
+    systemctl cat mysterium-toolkit-update.service >/dev/null 2>&1 \
+        || { echo "mysterium-toolkit-update.service is not installed — run ./update.sh" >&2; exit 1; }
+    systemctl start --no-block mysterium-toolkit-update.service; done_rc $? ;;
+
 # ── Packages ─────────────────────────────────────────────────────────────────
 pkg-install)                             # NAME
     [ $# -eq 1 ] && in_list "$1" irqbalance ethtool conntrack conntrack-tools fail2ban \
@@ -461,7 +470,7 @@ ipt)                                     # BINARY ARGS...
     "$bin" "$@"; done_rc $? ;;
 
 version)
-    echo "toolkit-helper 1.4.64"; exit 0 ;;
+    echo "toolkit-helper 1.4.89"; exit 0 ;;
 
 *)
     refuse "unknown action: ${ACTION:-<none>}" ;;

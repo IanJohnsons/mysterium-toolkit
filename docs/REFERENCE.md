@@ -83,8 +83,12 @@ Any toolkit can be the master: the one where you add nodes. A machine without a 
 ### Setup
 
 1. Install the toolkit on every node machine (`sudo ./setup.sh`).
-2. Open the dashboard of the machine you want as your control screen and use **⊕ Add Node**: the other machine's toolkit address (`http://IP:5000`; just the IP works) and its toolkit API key. **⚡ Test Connection** checks both before you save.
+2. Open the dashboard of the machine you want as your control screen and use **⊕ Add Node**: the other machine's toolkit address (`http://IP:5000`; just the IP works) and its toolkit API key — or, for a toolkit set up with a username and password, that login. **⚡ Test Connection** checks them before you save.
 3. Reach the other machines over your LAN or Tailscale — not through a router port forward.
+
+A node answers the master's poll (`/peer/data`) only with its key or login, also on the local network (since v1.4.89; before, any device on the LAN got it without one). Only the machine itself reads it without credentials.
+
+**One node per public IP.** Mysterium accepts one node per public IP address; the others on that address may show as offline and earn no rewards. Each node reports its own public IP (the node's `/connection/ip`, the address the internet sees). When two or more online nodes report the same one, the fleet page names them. Tailscale and LAN addresses do not count: machines behind one router have different ones and still share the router's public address.
 
 The fleet list is stored in `config/nodes.json` on the master. Editing it by hand works too:
 
@@ -103,6 +107,8 @@ The fleet list is stored in `config/nodes.json` on the master. Editing it by han
 
 Hot-reload: edit `nodes.json` while running — changes apply within 30 seconds.
 
+`nodes.json` holds every node's API key or password. The toolkit writes it with mode 600 and restricts an existing one that other users can read when it loads it. Node ids must be unique; a save with two nodes of the same id is refused. A node that logs in with a username and password has `toolkit_username` and `toolkit_password` instead of `toolkit_api_key`; the password, like the key, is never sent to the browser.
+
 Polling: the master asks all nodes at the same time — ten at once by default, four with `pi_mode`, or set `fleet_poll_workers` in `config/setup.json` — and starts a new round every 10 seconds (`FLEET_POLL_INTERVAL` in the environment, minimum 5). A node that does not answer only holds up its own slot, for the length of its timeout. The fleet cards keep the order of `nodes.json`. The dashboard poll (`/metrics`) carries only the fields the fleet cards show; `GET /fleet` returns every node's full record.
 
 Session lists travel only for nodes someone is looking at (v1.4.67). Each round, a node whose page has been open in the last 30 seconds gets the full poll; every other node gets a summary without its session lists — about a tenth of the size, with the same status, counts and earnings, so the fleet overview and its totals update exactly as before. Opening a node's page fetches its lists straight away. A node running a toolkit older than v1.4.67 does not know the summary and keeps answering with the full poll.
@@ -119,17 +125,18 @@ Every time the fleet is loaded or saved, the toolkit copies `config/nodes.json` 
 
 The fleet dashboard shows a version badge per node and an **↑ Update** button when a newer version is available on GitHub. Clicking it triggers a remote update on that node. An **↑ Update All** button updates all nodes in parallel.
 
-How the update works per install type:
+Every update is a full `update.sh` run — git, Python packages, the frontend build, the helper, sudoers, the timer and the restart:
 
-| Install type | Detection | Update method |
-|---|---|---|
-| Root (VPS, bare metal) | `getuid() == 0` | Full `update.sh` — pip deps, npm build, service restart |
-| Non-root systemd (desktop, Pi) | systemd present | `git pull` + `systemctl stop` + `systemctl start` |
-| Docker | `/.dockerenv` present | `git pull` + process exit → container restarts automatically |
+| Install | What the button starts |
+|---|---|
+| Runs as your user (desktop, Pi) | `mysterium-toolkit-update.service` through the helper — the unit the hourly timer starts. It runs in its own cgroup, so stopping the toolkit service does not stop the update. Output: `journalctl -u mysterium-toolkit-update`. |
+| Runs as root (VPS) | `update.sh` in a scope of its own (`systemd-run --scope`). Output: `logs/update.log`. |
 
-**Docker requirement:** the container must be started with `--restart=always` or `--restart=unless-stopped` so it restarts automatically after the process exits during update.
+Until v1.4.89 an install running as a user started the update with `systemd-run --user`, which needs a user session a system service does not have: the button said "Update started" and nothing ran. The hourly timer kept those installs current. If the helper cannot start the update, the dashboard now shows why.
 
-**Note:** `./update.sh` handles everything — git pull, pip deps, frontend build, service restart. No outer sudo needed. The script uses `$SUDO` internally for privileged commands. On root installs (VPS) simply run `./update.sh` as root.
+Only a new version number starts an update — from the button and from the timer. A commit that keeps the number is installed with the next release, or by running `./update.sh` by hand.
+
+**Note:** `./update.sh` handles everything — git pull, pip deps, frontend build, service restart. No outer sudo needed; it re-runs its system steps through sudo itself. On root installs (VPS) simply run `./update.sh` as root.
 
 ### Update branch: main or dev
 
@@ -187,27 +194,29 @@ Then: `ansible all -m shell -a "bash {{ toolkit_path }}/update.sh"`
 
 ### Mysterium Node in Docker — Reading Stats
 
-If your **Mysterium node** runs in Docker (not the toolkit itself), the toolkit connects to it via TequilAPI. Use the official Mysterium Docker command:
+If your **Mysterium node** runs in Docker (not the toolkit itself), the toolkit reads it through its API like any other node. This is the command the node installer uses, the way Mysterium documents it:
 
 ```bash
-docker run --cap-add NET_ADMIN -d -p 4449:4449 \
-    --name myst --restart unless-stopped \
+sudo docker run --cap-add NET_ADMIN --net host -d \
+    --name myst --restart=unless-stopped \
+    --log-opt max-size=10m --log-opt max-file=3 \
     -v myst-data:/var/lib/mysterium-node \
     mysteriumnetwork/myst:latest \
     service --agreed-terms-and-conditions
 ```
 
-TequilAPI is on **port 4449**. The `-p 4449:4449` flag exposes it to the host — this is required. There is no separate port 4050 in a standard Docker install.
+`--net host` is required: the node needs the host's network to work out the address it publishes for its VPN service. With it, the node's API (TequilAPI) is on `127.0.0.1:4050` and NodeUI on `http://localhost:4449`, exactly as with the package install, and nothing has to be mapped with `-p`. The log options cap the container's log at 3 × 10 MB.
 
-**Setup wizard:** run `python3 scripts/setup_wizard.py` (or re-run `setup.sh`). The wizard auto-detects running `myst` containers and reads the mapped port. When asked for the password, enter the password you set during the **Node UI onboarding** at `http://localhost:4449/ui` — this is not `mystberry`.
+**Setup:** run `sudo ./setup.sh`; it finds the running node on port 4050. The node password is the one you chose in NodeUI's onboarding at `http://localhost:4449` — not `mystberry`.
 
 **What the toolkit reads from Docker nodes via TequilAPI (full support):**
 - Earnings, sessions, session archive, node quality, services, settlement, MYST price
+- Tunnels and VPN traffic: with `--net host` the node's `myst` interfaces are created on the host, so the toolkit sees them as with a package install.
 
-**What is not available when the node runs in Docker (expected behaviour, not a bug):**
-- Live Connections counter and VPN Traffic card rely on network interface and process inspection on the host. When the node runs inside a container, these interfaces and the `myst` process are not visible from the host. The cards will show `0` or `N/A` — this is normal.
-- System Health subsystems (conntrack, CPU governor, kernel tuning) apply to the host, not the container. They still run against the host system.
-- Node restart via the dashboard requires the Docker socket to be accessible. If restart fails, run `docker restart myst` manually.
+**Differences with a package install:**
+- System Health subsystems (conntrack, CPU governor, kernel tuning) apply to the host, as always.
+- Node restart in the dashboard restarts the container when the toolkit's user may use Docker (member of the `docker` group); otherwise run `sudo docker restart myst`.
+- The node update button installs Mysterium's `.deb` package and does not apply to a Docker node. Update with `sudo docker pull mysteriumnetwork/myst:latest`, then remove and recreate the container with the command above; the `myst-data` volume keeps the identity.
 
 ---
 
@@ -221,7 +230,7 @@ The backend always runs as your normal user, never as root. Everything the dashb
 
 | Command | Purpose |
 |---------|---------|
-| `/usr/local/lib/mysterium-toolkit/toolkit-helper` | Health fixes and persistence, firewall and fail2ban changes, node restart, the auto-update timer, and the reads that need root (firewall listings, fail2ban status, WireGuard handshakes) |
+| `/usr/local/lib/mysterium-toolkit/toolkit-helper` | Health fixes and persistence, firewall and fail2ban changes, node restart, the auto-update timer and starting an update from the dashboard, and the reads that need root (firewall listings, fail2ban status, WireGuard handshakes) |
 | `<install dir>/update.sh` | Unattended updates through the timer; a manual `./update.sh` re-runs itself through it |
 | `<install dir>/bin/node_update.sh` | Installing a node release from the dashboard |
 
@@ -434,28 +443,14 @@ fail2ban protects port 5000 (toolkit dashboard) against brute force login attemp
 
 **What the toolkit manages:**
 - Only the `mysterium-dashboard` jail — nothing else
-- Written to `/etc/fail2ban/jail.local` inside a clearly marked toolkit block
-- All other jails (sshd, nginx, etc.) are left completely untouched
+- Written to its own file, `/etc/fail2ban/jail.d/zz-mysterium-toolkit.conf`, with its filter in `/etc/fail2ban/filter.d/mysterium-dashboard.conf`. The `zz-` makes fail2ban read it after other products' files, so their defaults cannot change this jail's port. Older versions used `jail.d/mysterium-toolkit.conf` or a block in `jail.local`; both are cleaned up.
+- All other jails (sshd, nginx, etc.) and `jail.local` are left untouched
 
-**Toolkit managed toggle** — if you already use another tool (e.g. ServerGuardian) to manage fail2ban, disable the toggle in the Security tab. The toolkit then operates read-only: it shows fail2ban status but never writes to `jail.local`.
+**Toolkit managed toggle** — if you already use another tool to manage fail2ban, disable the toggle in the Security tab. The toolkit then operates read-only: it shows fail2ban status but never writes a jail.
 
-**Custom jails** — to add jails beyond what the toolkit manages, edit `/etc/fail2ban/jail.local` manually and add your jails **outside** the toolkit block:
+**Custom jails** go in `jail.local` or a file of your own in `jail.d/`; the toolkit never touches them.
 
-```
-# --- Mysterium Toolkit managed jails ---
-[mysterium-dashboard]
-...
-# --- End Mysterium Toolkit ---
-
-# Your custom jails go here — the toolkit never touches these:
-[sshd]
-enabled = true
-port = ssh
-maxretry = 5
-bantime = 86400
-```
-
-Install fail2ban via the CLI menu → Security & Upgrades → option 1, or via `sudo apt install fail2ban`.
+Setup offers the jail in step 12.5: it installs fail2ban when it is missing, and adds the jail when fail2ban is already there (since v1.4.89; before, an installed fail2ban meant no jail). Later: the CLI menu → Security & Upgrades, or `sudo apt install fail2ban` and the Security tab.
 
 ### Tailscale
 

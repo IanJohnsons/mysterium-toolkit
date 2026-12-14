@@ -65,6 +65,9 @@ _setup_tls() {
         _ADDRS="$_ADDRS
 $(tailscale ip -4 2>/dev/null)"
     fi
+    # The public address for the certificate. v1.4.89: said, because it is a
+    # request to an outside service (api.ipify.org) that returns this address.
+    echo -e "  ${DIM}Asking api.ipify.org for this machine's public address (for the certificate)…${NC}"
     _PUB_IP=$(curl -sf --max-time 5 https://api.ipify.org 2>/dev/null || echo "")
     _ADDRS=$(printf '%s\n%s\n' "$_ADDRS" "$_PUB_IP" | grep -E '^[0-9]+(\.[0-9]+){3}$' | grep -v '^127\.' | sort -u)
 
@@ -107,6 +110,11 @@ $(tailscale ip -4 2>/dev/null)"
 
         echo -e "  Generating certificate for: ${CYAN}$_SAN${NC}"
 
+        # v1.4.89: the key is created readable for its owner only. It used to get
+        # the default permissions until the chmod 600 below.
+        local _tls_umask
+        _tls_umask=$(umask)
+        umask 077
         if command -v openssl &>/dev/null; then
             openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
                 -keyout "$_TLS_KEY" -out "$_TLS_CERT" \
@@ -171,6 +179,7 @@ TLS_PY_EOF
                 echo -e "  ${DIM}  Install openssl, or: venv/bin/python -m pip install cryptography${NC}"
             fi
         fi
+        umask "$_tls_umask"
     fi
 
     if [ -f "$_TLS_CERT" ] && [ -f "$_TLS_KEY" ]; then
@@ -1273,14 +1282,29 @@ fi
 if command -v vnstat &>/dev/null; then
     VNSTAT_CONF="/etc/vnstat.conf"
     if [ -f "$VNSTAT_CONF" ]; then
-        if grep -q "DayEntries" "$VNSTAT_CONF"; then
-            _sudo sed -i 's/DayEntries.*/DayEntries 1095/' "$VNSTAT_CONF" 2>/dev/null &&                 echo -e "  ${GREEN}✓ vnstat: DayEntries set to 1095 (3 years)${NC}" || true
+        # v1.4.89: vnstat 2.x keeps days under DailyDays (default 62, commented
+        # out in the shipped file); DayEntries and MonthEntries are vnstat 1.x.
+        # The old step looked for "DayEntries", matched ";TopDayEntries" on
+        # vnstat 2, changed nothing and still reported success. Each key is set
+        # whether its line is commented out or not, and appended when missing.
+        _vn_set() {   # KEY VALUE — only ever raises a retention, never lowers one
+            local _cur
+            _cur=$(grep -E "^$1[[:space:]]" "$VNSTAT_CONF" | tail -1 | awk '{print $2}')
+            if [ "$_cur" = "-1" ] || { [ -n "$_cur" ] && [ "$_cur" -ge "$2" ] 2>/dev/null; }; then
+                return 0
+            fi
+            if grep -qE "^[;#[:space:]]*$1[[:space:]]" "$VNSTAT_CONF"; then
+                _sudo sed -i -E "s/^[;#[:space:]]*$1[[:space:]].*/$1 $2/" "$VNSTAT_CONF" 2>/dev/null
+            else
+                echo "$1 $2" | _sudo tee -a "$VNSTAT_CONF" >/dev/null 2>&1
+            fi
+        }
+        if grep -qE "^[;#[:space:]]*DayEntries[[:space:]]" "$VNSTAT_CONF"; then
+            _vn_set DayEntries 1095 && _vn_set MonthEntries 36 \
+                && echo -e "  ${GREEN}✓ vnstat keeps at least 3 years of days (DayEntries)${NC}"
         else
-            echo "DayEntries 1095" | _sudo tee -a "$VNSTAT_CONF" >/dev/null 2>&1 &&                 echo -e "  ${GREEN}✓ vnstat: DayEntries 1095 added${NC}" || true
-        fi
-        # Also set MonthEntries to 36 (3 years of monthly totals — default is already unlimited but be explicit)
-        if grep -q "MonthEntries" "$VNSTAT_CONF"; then
-            _sudo sed -i 's/MonthEntries.*/MonthEntries 36/' "$VNSTAT_CONF" 2>/dev/null || true
+            _vn_set DailyDays 1095 && _vn_set MonthlyMonths 36 \
+                && echo -e "  ${GREEN}✓ vnstat keeps at least 3 years of days (DailyDays)${NC}"
         fi
         _sudo systemctl restart vnstat 2>/dev/null || _sudo service vnstat restart 2>/dev/null || true
     else
@@ -1842,26 +1866,49 @@ fi
 # ============ STEP 12.5: OPTIONAL FAIL2BAN ============
 echo
 echo "Step 12.5: fail2ban (optional brute force protection)..."
+# v1.4.89: also when fail2ban is already installed — it used to skip the jail
+# then, so the dashboard had no protection unless fail2ban came from this step.
+# Installs and writes through sudo (it used an undefined $SUDO and a bare
+# apt-get, which failed for a setup started without sudo), and writes the jail
+# file the dashboard manages (jail.d/zz-mysterium-toolkit.conf).
+_F2B_DO=0
 if command -v fail2ban-client &>/dev/null; then
-    echo -e "  ${GREEN}✓ fail2ban already installed — skipping${NC}"
+    if [ -f /etc/fail2ban/jail.d/zz-mysterium-toolkit.conf ] || [ -f /etc/fail2ban/jail.d/mysterium-toolkit.conf ]; then
+        echo -e "  ${GREEN}✓ fail2ban installed, mysterium-dashboard jail present${NC}"
+    else
+        echo -e "  fail2ban is installed. It can block addresses that keep guessing the dashboard login."
+        echo -e "  ${DIM}  Only the mysterium-dashboard jail is created — existing jails are never touched.${NC}"
+        printf "  Add the mysterium-dashboard jail? [y/N]: "
+        read -r _f2b_answer </dev/tty
+        [[ "$_f2b_answer" =~ ^[Yy]$ ]] && _F2B_DO=1 || echo -e "  ${DIM}  Skipped${NC}"
+    fi
 else
-    echo -e "  fail2ban provides brute force protection for your toolkit dashboard (port 5000)."
+    echo -e "  fail2ban provides brute force protection for your toolkit dashboard (port ${DASHBOARD_PORT:-5000})."
     echo -e "  ${DIM}  Only the mysterium-dashboard jail is created — existing jails are never touched.${NC}"
     echo
     printf "  Install fail2ban? [y/N]: "
     read -r _f2b_answer </dev/tty
     if [[ "$_f2b_answer" =~ ^[Yy]$ ]]; then
-        apt-get install -y -qq fail2ban >/dev/null 2>&1 || true
+        _sudo apt-get install -y -qq fail2ban >/dev/null 2>&1 || true
         if command -v fail2ban-client &>/dev/null; then
-            _F2B_JAILD="/etc/fail2ban/jail.d/mysterium-toolkit.conf"
-            _F2B_LOCAL="/etc/fail2ban/jail.local"
-            _F2B_FILTER="/etc/fail2ban/filter.d/mysterium-dashboard.conf"
-            # v1.4.2: this used to run without $SUDO. When setup ran as a normal
-            # user the write to /etc/fail2ban/filter.d/ failed with permission
-            # denied, the error went to stderr, and setup still reported success.
-            # fail2ban then skipped the jail entirely ("Unable to read the filter")
-            # and the dashboard showed no protection and no warning.
-            $SUDO tee "$_F2B_FILTER" > /dev/null << 'F2B_FILTER_EOF'
+            _F2B_DO=1
+        else
+            echo -e "  ${RED}✗ fail2ban installation failed${NC}"
+        fi
+    else
+        echo -e "  ${DIM}  Skipped${NC}"
+    fi
+fi
+if [ "$_F2B_DO" = "1" ]; then
+    _F2B_JAILD="/etc/fail2ban/jail.d/zz-mysterium-toolkit.conf"
+    _F2B_LOCAL="/etc/fail2ban/jail.local"
+    _F2B_FILTER="/etc/fail2ban/filter.d/mysterium-dashboard.conf"
+    # v1.4.2: this used to run without sudo. When setup ran as a normal
+    # user the write to /etc/fail2ban/filter.d/ failed with permission
+    # denied, the error went to stderr, and setup still reported success.
+    # fail2ban then skipped the jail entirely ("Unable to read the filter")
+    # and the dashboard showed no protection and no warning.
+    _sudo tee "$_F2B_FILTER" > /dev/null << 'F2B_FILTER_EOF'
 [Definition]
 # Matches the line the application writes itself, not a web-server access log.
 # The previous pattern (^<HOST> -.*".*" 401) relied on werkzeug's access log;
@@ -1870,66 +1917,60 @@ else
 failregex = ^.*Auth failed from <HOST>\s.*$
 ignoreregex =
 F2B_FILTER_EOF
-            # Migration: remove the old toolkit block from jail.local (older versions
-            # wrote there). We now use an isolated jail.d file that cannot conflict
-            # with a user's existing jail.local.
-            _BLOCK_START="# --- Mysterium Toolkit managed jails ---"
-            _BLOCK_END="# --- End Mysterium Toolkit ---"
-            if [ -f "$_F2B_LOCAL" ] && $SUDO grep -q "$_BLOCK_START" "$_F2B_LOCAL" 2>/dev/null; then
-                $SUDO sed -i "/$_BLOCK_START/,/$_BLOCK_END/d" "$_F2B_LOCAL" 2>/dev/null || true
-                echo -e "  ${DIM}  Migrated: removed old toolkit block from jail.local${NC}"
-            fi
-            # Write the standalone toolkit jail file (dashboard port only — never sshd).
-            {
-                echo "# Mysterium Toolkit — managed jail file."
-                echo "# This entire file is owned by the toolkit; edit jails via the dashboard."
-                echo "# The toolkit never touches sshd, recidive or any system jail."
-                echo ""
-                echo "[mysterium-dashboard]"
-                echo "enabled  = true"
-                echo "port     = ${DASHBOARD_PORT:-5000}"
-                echo "filter   = mysterium-dashboard"
-                echo "logpath  = $TOOLKIT_DIR/logs/backend.log"
-                echo "maxretry = 5"
-                echo "bantime  = 86400"
-                echo "findtime = 600"
-            } | $SUDO tee "$_F2B_JAILD" > /dev/null
-            echo -e "  ${DIM}  Created mysterium-dashboard jail in jail.d (protects dashboard on port ${DASHBOARD_PORT:-5000})${NC}"
+    # Migration: remove the old toolkit block from jail.local (older versions
+    # wrote there). We now use an isolated jail.d file that cannot conflict
+    # with a user's existing jail.local.
+    _BLOCK_START="# --- Mysterium Toolkit managed jails ---"
+    _BLOCK_END="# --- End Mysterium Toolkit ---"
+    if [ -f "$_F2B_LOCAL" ] && _sudo grep -q "$_BLOCK_START" "$_F2B_LOCAL" 2>/dev/null; then
+        _sudo sed -i "/$_BLOCK_START/,/$_BLOCK_END/d" "$_F2B_LOCAL" 2>/dev/null || true
+        echo -e "  ${DIM}  Migrated: removed old toolkit block from jail.local${NC}"
+    fi
+    # Write the standalone toolkit jail file (dashboard port only — never sshd).
+    {
+        echo "# Mysterium Toolkit — managed jail file."
+        echo "# This entire file is owned by the toolkit; edit jails via the dashboard."
+        echo "# The toolkit never touches sshd, recidive or any system jail."
+        echo ""
+        echo "[mysterium-dashboard]"
+        echo "enabled  = true"
+        echo "port     = ${DASHBOARD_PORT:-5000}"
+        echo "filter   = mysterium-dashboard"
+        echo "logpath  = $TOOLKIT_DIR/logs/backend.log"
+        echo "maxretry = 5"
+        echo "bantime  = 86400"
+        echo "findtime = 600"
+    } | _sudo tee "$_F2B_JAILD" > /dev/null
+    echo -e "  ${DIM}  Created mysterium-dashboard jail in jail.d (protects dashboard on port ${DASHBOARD_PORT:-5000})${NC}"
 
-            systemctl enable fail2ban >/dev/null 2>&1 || true
-            systemctl restart fail2ban >/dev/null 2>&1 || true
+    _sudo systemctl enable fail2ban >/dev/null 2>&1 || true
+    _sudo systemctl restart fail2ban >/dev/null 2>&1 || true
 
-            # v1.4.2: verify instead of assuming. Both files must exist and the
-            # jail must actually be loaded — fail2ban skips a jail whose filter is
-            # missing and reports that only in its own log, which nobody reads.
-            sleep 2
-            _F2B_OK=1
-            if [ ! -f "$_F2B_FILTER" ]; then
-                echo -e "  ${RED}✗ filter file was not created: $_F2B_FILTER${NC}"
-                _F2B_OK=0
-            fi
-            if [ ! -f "$_F2B_JAILD" ]; then
-                echo -e "  ${RED}✗ jail file was not created: $_F2B_JAILD${NC}"
-                _F2B_OK=0
-            fi
-            if [ "$_F2B_OK" = "1" ]; then
-                if $SUDO fail2ban-client status 2>/dev/null | grep -q "mysterium-dashboard"; then
-                    echo -e "  ${GREEN}✓ fail2ban configured — mysterium-dashboard jail active${NC}"
-                else
-                    echo -e "  ${RED}✗ jail files written but fail2ban did not load the jail${NC}"
-                    echo -e "  ${DIM}    Check: sudo journalctl -u fail2ban -n 20${NC}"
-                    _F2B_OK=0
-                fi
-            fi
-            if [ "$_F2B_OK" = "0" ]; then
-                echo -e "  ${DIM}    The dashboard is running WITHOUT fail2ban protection.${NC}"
-                echo -e "  ${DIM}    Re-run setup with sudo, or configure it later via ./start.sh${NC}"
-            fi
+    # v1.4.2: verify instead of assuming. Both files must exist and the
+    # jail must actually be loaded — fail2ban skips a jail whose filter is
+    # missing and reports that only in its own log, which nobody reads.
+    sleep 2
+    _F2B_OK=1
+    if [ ! -f "$_F2B_FILTER" ]; then
+        echo -e "  ${RED}✗ filter file was not created: $_F2B_FILTER${NC}"
+        _F2B_OK=0
+    fi
+    if [ ! -f "$_F2B_JAILD" ]; then
+        echo -e "  ${RED}✗ jail file was not created: $_F2B_JAILD${NC}"
+        _F2B_OK=0
+    fi
+    if [ "$_F2B_OK" = "1" ]; then
+        if _sudo fail2ban-client status 2>/dev/null | grep -q "mysterium-dashboard"; then
+            echo -e "  ${GREEN}✓ fail2ban configured — mysterium-dashboard jail active${NC}"
         else
-            echo -e "  ${RED}✗ fail2ban installation failed${NC}"
+            echo -e "  ${RED}✗ jail files written but fail2ban did not load the jail${NC}"
+            echo -e "  ${DIM}    Check: sudo journalctl -u fail2ban -n 20${NC}"
+            _F2B_OK=0
         fi
-    else
-        echo -e "  ${DIM}  Skipped${NC}"
+    fi
+    if [ "$_F2B_OK" = "0" ]; then
+        echo -e "  ${DIM}    The dashboard is running WITHOUT fail2ban protection.${NC}"
+        echo -e "  ${DIM}    Re-run setup with sudo, or configure it later via ./start.sh${NC}"
     fi
 fi
 

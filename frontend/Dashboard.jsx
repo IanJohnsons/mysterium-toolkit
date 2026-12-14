@@ -563,6 +563,17 @@ const MobileSortBar = ({ state, setState, keys }) => (
   </div>
 );
 
+// v1.4.89: Mysterium's own quality thresholds (help.mystnodes.com, "Node service
+// quality explained"): 1.8 or higher serves all services, 0.5 or higher still
+// carries business (B2B) traffic, and a node without enough data is set to 1.5.
+const QUALITY_ALL = 1.8;
+const QUALITY_B2B = 0.5;
+const QUALITY_HELP = 'Mysterium quality score, 0–3. 1.8 or higher: all services. 0.5–1.8: business (B2B) traffic only. Below 0.5: under both thresholds. A new node without enough data is set to 1.5.';
+const qualityClass = (score) => score == null ? 'text-slate-500'
+  : score >= QUALITY_ALL ? 'text-green-400'
+  : score >= QUALITY_B2B ? 'text-amber-400'
+  : 'text-red-400';
+
 // Auto-retry component shown when backend is unreachable (e.g. during update)
 const formatDataSize = (mb) => {
   const v = (mb == null || isNaN(mb)) ? 0 : Number(mb);
@@ -1480,6 +1491,7 @@ const MysteriumDashboard = () => {
   const [autoUpdateError, setAutoUpdateError] = useState('');
   const [nodeUpdateInfo, setNodeUpdateInfo] = useState(null);
   const [nodeUpdateStates, setNodeUpdateStates] = useState({}); // {nodeId: 'idle'|'updating'|'done'|'error'}
+  const [nodeUpdateErrors, setNodeUpdateErrors] = useState({}); // v1.4.89: {nodeId: why the update did not start}
   // v1.4.42: what the fleet update button actually did, per node. Declared here
   // rather than inside the fleet branch — a const in that branch is invisible to
   // the node dashboard JSX below it, which is how toggleAutoUpdate broke once.
@@ -1501,7 +1513,7 @@ const MysteriumDashboard = () => {
   // close over the value as it was when the request went out.
   const fleetEditNodeRef = useRef(null);
   useEffect(() => { fleetEditNodeRef.current = fleetEditNode; }, [fleetEditNode]);
-  const [fleetForm, setFleetForm] = useState({ label: '', toolkit_url: '', url: '', toolkit_api_key: '', tls_cert: '', tls_verify: true });
+  const [fleetForm, setFleetForm] = useState({ label: '', toolkit_url: '', url: '', toolkit_api_key: '', toolkit_username: '', toolkit_password: '', tls_cert: '', tls_verify: true });
   // v1.4.53: certificate fetched from an https:// node, and whether to pin it on save.
   const [fleetCert, setFleetCert] = useState({ loading: false, result: null, pin: false });
   const [fleetProbing, setFleetProbing] = useState(false);
@@ -2301,10 +2313,7 @@ const MysteriumDashboard = () => {
               <code className="block bg-slate-800 p-4 rounded border border-slate-700 text-sm mb-4">
                 sudo ./setup.sh
               </code>
-              <p className="text-xs text-slate-500 mb-4">Then start the toolkit and refresh this page:</p>
-              <code className="block bg-slate-800 p-3 rounded border border-slate-700 text-sm mb-5">
-                ./start.sh
-              </code>
+              <p className="text-xs text-slate-500 mb-5">Setup starts the toolkit when it ends. Then press Retry.</p>
               <button
                 onClick={() => { setSetupMode('loading'); loadConfig(); }}
                 className="px-5 py-2 bg-emerald-500 hover:bg-emerald-600 text-white rounded font-semibold transition text-sm"
@@ -2515,7 +2524,7 @@ const MysteriumDashboard = () => {
       // ── Fleet Node Manager — uses top-level state to survive re-renders ───
       const openFleetAdd = () => {
         setFleetEditNode(null);
-        setFleetForm({ label: '', toolkit_url: '', url: '', toolkit_api_key: '', tls_cert: '', tls_verify: true });
+        setFleetForm({ label: '', toolkit_url: '', url: '', toolkit_api_key: '', toolkit_username: '', toolkit_password: '', tls_cert: '', tls_verify: true });
         setFleetCert({ loading: false, result: null, pin: false });
         setFleetProbeResult(null);
         setFleetSaveError('');
@@ -2542,7 +2551,8 @@ const MysteriumDashboard = () => {
         setFleetCert({ loading: false, result: null, pin: false });
         setFleetForm({
           label: node.label || '', toolkit_url: node.toolkit_url || '', url: node.url || '',
-          toolkit_api_key: '', tls_cert: node.tls_cert || '', tls_verify: node.tls_verify !== false,
+          toolkit_api_key: '', toolkit_username: '', toolkit_password: '',
+          tls_cert: node.tls_cert || '', tls_verify: node.tls_verify !== false,
         });
         setFleetProbeResult(null);
         setFleetSaveError('');
@@ -2570,6 +2580,7 @@ const MysteriumDashboard = () => {
                 label: f.label === (node.label || '') ? (cfg.label || f.label) : f.label,
                 toolkit_url: f.toolkit_url === (node.toolkit_url || '') ? (cfg.toolkit_url || f.toolkit_url) : f.toolkit_url,
                 url: f.url === (node.url || '') ? (cfg.url || f.url) : f.url,
+                toolkit_username: f.toolkit_username || cfg.toolkit_username || '',
                 tls_cert: f.tls_cert === (node.tls_cert || '') ? (cfg.tls_cert || '') : f.tls_cert,
                 tls_verify: f.tls_verify === (node.tls_verify !== false) ? (cfg.tls_verify !== false) : f.tls_verify,
               };
@@ -2609,7 +2620,7 @@ const MysteriumDashboard = () => {
           const r = await fetch(`${backendUrlRef.current}/fleet/probe`, {
             method: 'POST',
             headers: { ...authHeaderRef.current, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ toolkit_url: fleetForm.toolkit_url, toolkit_api_key: fleetForm.toolkit_api_key, node_id: fleetEditNode ? fleetEditNode.id : undefined, tls_cert: fleetForm.tls_cert, tls_verify: fleetForm.tls_verify }),
+            body: JSON.stringify({ toolkit_url: fleetForm.toolkit_url, toolkit_api_key: fleetForm.toolkit_api_key, toolkit_username: fleetForm.toolkit_username, toolkit_password: fleetForm.toolkit_password, node_id: fleetEditNode ? fleetEditNode.id : undefined, tls_cert: fleetForm.tls_cert, tls_verify: fleetForm.tls_verify }),
           });
           const d = await r.json();
           setFleetProbeResult(d);
@@ -2627,8 +2638,9 @@ const MysteriumDashboard = () => {
           setFleetSaveError('Toolkit URL is required.');
           return;
         }
-        if (!fleetEditNode && !fleetForm.toolkit_api_key) {
-          setFleetSaveError('API key is required when adding a node.');
+        const fleetUsesPassword = !!(fleetForm.toolkit_username && fleetForm.toolkit_password);
+        if (!fleetEditNode && !fleetForm.toolkit_api_key && !fleetUsesPassword) {
+          setFleetSaveError('Give the node\'s toolkit API key, or the username and password it logs in with.');
           return;
         }
         // v1.4.5: this POST rewrites the whole of nodes.json from fleetConfigNodes.
@@ -2670,8 +2682,15 @@ const MysteriumDashboard = () => {
               // Empty key field means "unchanged" — the backend keeps the stored one.
               if (fleetForm.toolkit_api_key) merged.toolkit_api_key = fleetForm.toolkit_api_key;
               else delete merged.toolkit_api_key;
+              // v1.4.89: username + password instead of a key. An empty password
+              // keeps the stored one (the backend matches it by username).
+              if (fleetForm.toolkit_username) {
+                merged.toolkit_username = fleetForm.toolkit_username;
+                if (fleetForm.toolkit_password) merged.toolkit_password = fleetForm.toolkit_password;
+                else delete merged.toolkit_password;
+              } else { delete merged.toolkit_username; delete merged.toolkit_password; }
               if (!isHttps) { delete merged.tls_cert; delete merged.tls_verify; }
-              delete merged.has_api_key; delete merged.api_key_hint;
+              delete merged.has_api_key; delete merged.api_key_hint; delete merged.has_password;
               return merged;
             });
             if (!matched) {
@@ -2684,12 +2703,13 @@ const MysteriumDashboard = () => {
               id: fleetForm.label.toLowerCase().replace(/[^a-z0-9]/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '') || `node${fleetConfigNodes.length}`,
               label: fleetForm.label || fleetForm.toolkit_url,
               toolkit_url: fleetForm.toolkit_url,
-              toolkit_api_key: fleetForm.toolkit_api_key,
+              ...(fleetForm.toolkit_api_key ? { toolkit_api_key: fleetForm.toolkit_api_key } : {}),
+              ...(fleetUsesPassword ? { toolkit_username: fleetForm.toolkit_username, toolkit_password: fleetForm.toolkit_password } : {}),
               ...(fleetForm.url ? { url: fleetForm.url } : {}),
               ...tlsFields,
             };
             updated = [...fleetConfigNodes.map(n => {
-              const c = { ...n }; delete c.has_api_key; delete c.api_key_hint; return c;
+              const c = { ...n }; delete c.has_api_key; delete c.api_key_hint; delete c.has_password; return c;
             }), newNode];
           }
           const r = await fetch(`${backendUrlRef.current}/fleet/config`, {
@@ -2900,28 +2920,10 @@ const MysteriumDashboard = () => {
                             <p className="text-xs text-slate-600 mt-1">IP address and port of the remote toolkit backend</p>
                           </div>
 
-                          {/* TequilAPI URL — optional, auto-discovered by the probe.
-                              Missing from this form until v1.4.5, so a node added
-                              through the UI never got one written to nodes.json. */}
-                          <div>
-                            <label className="block text-xs text-slate-400 mb-1">TequilAPI URL <span className="text-slate-600">(optional)</span></label>
-                            <input
-                              value={fleetForm.url}
-                              onChange={e => {
-                                // The node API speaks plain HTTP only — it has no TLS and
-                                // binds to loopback. An https:// address here makes every
-                                // poll fail and drops the node out of the fleet, which is
-                                // exactly what happened when the s was added by hand.
-                                // Correct it the same way 4449 is corrected to 4050.
-                                let v = e.target.value.trim();
-                                if (/^https:\/\//i.test(v)) v = v.replace(/^https:\/\//i, 'http://');
-                                setFleetForm(f => ({ ...f, url: v }));
-                              }}
-                              placeholder="http://NODE_IP:4050"
-                              className="w-full bg-slate-800 border border-slate-600 focus:border-violet-400 rounded px-3 py-2 text-xs text-slate-200 outline-none transition font-mono"
-                            />
-                            <p className="text-xs text-slate-600 mt-1">Node API, port 4050, plain HTTP — it has no TLS. Leave empty to let the connection test fill it in. Port 4449 is corrected to 4050 automatically.</p>
-                          </div>
+                          {/* v1.4.89: no TequilAPI URL field. The master reads every node
+                              through its toolkit; the node API listens on 127.0.0.1 only
+                              and cannot be reached from another machine. A value the
+                              connection test fills in is still kept in nodes.json. */}
 
                           {/* API Key */}
                           <div>
@@ -2946,6 +2948,29 @@ const MysteriumDashboard = () => {
                             {fleetEditNode && (
                               <p className="text-xs text-slate-600 mt-1">Leave empty to keep the current key. The key stays on the server and is never sent to this page.</p>
                             )}
+                          </div>
+
+                          {/* v1.4.89: a node whose toolkit logs in with a username and password */}
+                          <div>
+                            <label className="block text-xs text-slate-400 mb-1">Or its login <span className="text-slate-600">(a toolkit set up with username and password)</span></label>
+                            <div className="flex gap-2">
+                              <input
+                                value={fleetForm.toolkit_username}
+                                onChange={e => { setFleetForm(f => ({ ...f, toolkit_username: e.target.value.trim() })); setFleetProbeResult(null); }}
+                                placeholder="username"
+                                autoComplete="off"
+                                className="w-1/2 bg-slate-800 border border-slate-600 focus:border-violet-400 rounded px-3 py-2 text-xs text-slate-200 outline-none transition font-mono"
+                              />
+                              <input
+                                type="password"
+                                value={fleetForm.toolkit_password}
+                                onChange={e => { setFleetForm(f => ({ ...f, toolkit_password: e.target.value })); setFleetProbeResult(null); }}
+                                placeholder={fleetEditNode && fleetForm.toolkit_username ? 'Unchanged' : 'password'}
+                                autoComplete="new-password"
+                                className="w-1/2 bg-slate-800 border border-slate-600 focus:border-violet-400 rounded px-3 py-2 text-xs text-slate-200 outline-none transition font-mono"
+                              />
+                            </div>
+                            <p className="text-xs text-slate-600 mt-1">Used only when no API key is given. The password stays on this server.</p>
                           </div>
 
                           {/* TLS — only relevant for https:// nodes */}
@@ -3148,7 +3173,7 @@ const MysteriumDashboard = () => {
                               </button>
                             )}
                           </div>
-                          <button onClick={handleFleetSave} disabled={fleetSaving || !fleetForm.toolkit_url || (!fleetEditNode && !fleetForm.toolkit_api_key)}
+                          <button onClick={handleFleetSave} disabled={fleetSaving || !fleetForm.toolkit_url || (!fleetEditNode && !fleetForm.toolkit_api_key && !(fleetForm.toolkit_username && fleetForm.toolkit_password))}
                             className="px-4 py-2 text-xs font-semibold rounded border border-violet-500/40 bg-violet-500/20 text-violet-200 hover:bg-violet-500/30 transition disabled:opacity-40">
                             {fleetSaving ? '⟳ Saving…' : fleetEditNode ? '✓ Save Changes' : '⊕ Add to Fleet'}
                           </button>
@@ -3282,7 +3307,7 @@ const MysteriumDashboard = () => {
                           ) : nodeUpdateStates[n.id] === 'done' ? (
                             <span className="text-[10px] text-emerald-400">✓ Update sent — restarting</span>
                           ) : nodeUpdateStates[n.id] === 'error' ? (
-                            <span className="text-[10px] text-red-400">✗ Update failed</span>
+                            <span className="text-[10px] text-red-400" title={nodeUpdateErrors[n.id] || ''}>✗ Update failed{nodeUpdateErrors[n.id] ? ': ' + nodeUpdateErrors[n.id] : ''}</span>
                           ) : (
                             <button
                               onClick={async () => {
@@ -3292,6 +3317,7 @@ const MysteriumDashboard = () => {
                                   const r = await fetch(url, { method: 'POST', headers: authHeaderRef.current || {} });
                                   const d = await r.json();
                                   setNodeUpdateStates(s => ({ ...s, [n.id]: d.success ? 'done' : 'error' }));
+                                  if (!d.success) setNodeUpdateErrors(s => ({ ...s, [n.id]: d.error || 'refused' }));
                                 } catch {
                                   setNodeUpdateStates(s => ({ ...s, [n.id]: 'error' }));
                                 }
@@ -3339,10 +3365,10 @@ const MysteriumDashboard = () => {
                         {(n.node_quality?.quality_score != null || n.node_quality?.monitoring_failed) && (() => {
                           const qs = n.node_quality?.quality_score;
                           const qFailed = n.node_quality?.monitoring_failed === true;
-                          const qcls = qFailed || (qs != null && qs < 1) ? 'text-red-400/80'
-                            : qs != null && qs < 2 ? 'text-amber-400/80' : 'text-emerald-400/70';
+                          const qcls = qFailed || (qs != null && qs < QUALITY_B2B) ? 'text-red-400/80'
+                            : qs != null && qs < QUALITY_ALL ? 'text-amber-400/80' : 'text-emerald-400/70';
                           return (
-                            <span className={qcls} title="Mysterium Discovery quality score, 0–3">
+                            <span className={qcls} title={QUALITY_HELP}>
                               {'Q: ' + (qs != null ? Number(qs).toFixed(2) : '—') + (qFailed ? ' · monitoring failed' : '')}
                             </span>
                           );
@@ -3440,7 +3466,7 @@ const MysteriumDashboard = () => {
                       <span className="ml-2 text-xs font-normal text-emerald-400">✓ update sent — restarting</span>
                     );
                     if (st === 'error') return (
-                      <span className="ml-2 text-xs font-normal text-red-400">✗ update failed</span>
+                      <span className="ml-2 text-xs font-normal text-red-400" title={nodeUpdateErrors[selectedNodeId || '_local'] || ''}>✗ update failed{nodeUpdateErrors[selectedNodeId || '_local'] ? ': ' + nodeUpdateErrors[selectedNodeId || '_local'] : ''}</span>
                     );
                     return (
                       <button
@@ -3469,6 +3495,7 @@ const MysteriumDashboard = () => {
                             });
                             const d = await r.json();
                             setNodeUpdateStates(s2 => ({ ...s2, [key]: d.success ? 'done' : 'error' }));
+                            if (!d.success) setNodeUpdateErrors(s2 => ({ ...s2, [key]: d.error || 'refused' }));
                           } catch {
                             setNodeUpdateStates(s2 => ({ ...s2, [key]: 'error' }));
                           }
@@ -3565,6 +3592,13 @@ const MysteriumDashboard = () => {
                 )}
               </div>
 
+              {/* v1.4.89: nodes that report the same public IP (not the Tailscale or LAN address). */}
+              {(metrics.fleet.shared_ip_groups || []).map((g) => (
+                <div key={g.ip} className="mb-2.5 text-xs px-3 py-2 rounded border border-amber-500/40 bg-amber-500/10 text-amber-200">
+                  <span className="font-semibold">{g.nodes.join(', ')}</span> share one public IP ({g.ip}). Mysterium accepts one node per public IP; the others may show as offline and earn no rewards. The address that counts is the one the internet sees — Tailscale or LAN addresses do not change it.
+                </div>
+              ))}
+
               {/* Node cards — click to view that node's full dashboard */}
               <div className="flex gap-2 flex-wrap">
                 {metrics.fleet.nodes?.map((n) => {
@@ -3620,7 +3654,7 @@ const MysteriumDashboard = () => {
                             ) : nodeUpdateStates[n.id] === 'done' ? (
                               <span className="text-[9px] text-emerald-400">✓ restarting</span>
                             ) : nodeUpdateStates[n.id] === 'error' ? (
-                              <span className="text-[9px] text-red-400">✗ failed</span>
+                              <span className="text-[9px] text-red-400" title={nodeUpdateErrors[n.id] || ''}>✗ failed</span>
                             ) : (
                               <button
                                 onClick={async () => {
@@ -3630,6 +3664,7 @@ const MysteriumDashboard = () => {
                                     const r = await fetch(url, { method: 'POST', headers: authHeaderRef.current || {} });
                                     const d = await r.json();
                                     setNodeUpdateStates(s => ({ ...s, [n.id]: d.success ? 'done' : 'error' }));
+                                    if (!d.success) setNodeUpdateErrors(s => ({ ...s, [n.id]: d.error || 'refused' }));
                                   } catch {
                                     setNodeUpdateStates(s => ({ ...s, [n.id]: 'error' }));
                                   }
@@ -3787,7 +3822,7 @@ const MysteriumDashboard = () => {
               <div className="inline-block p-2 rounded mb-3 text-emerald-400 bg-emerald-500/10 border border-emerald-500/30">
                 <Activity className="w-4 h-4" />
               </div>
-              <h3 className="text-xs font-semibold text-slate-300 tracking-wide mb-2">Clients & Tunnels</h3>
+              <h3 className="text-xs font-semibold text-slate-300 tracking-wide mb-2" title="Clients = consumer identities with a live session. A B2B client is one business identity; the users behind it are not visible. Tunnels = one per session of a tunnel service.">Clients & Tunnels</h3>
               <div className="flex items-center gap-2">
                 <div className="text-2xl font-bold mb-1">{safeNum(metrics.clients?.connected || 0)}</div>
                 {safeNum(metrics.clients?.connected || 0) > 0 && (
@@ -4188,7 +4223,7 @@ const MysteriumDashboard = () => {
                         <div className="hidden sm:block space-y-2">
                           <div className="grid grid-cols-12 gap-2 text-xs text-slate-500 font-semibold uppercase tracking-widest px-3 py-1">
                             <div className="col-span-1">●</div>
-                            <div className={`col-span-3 ${hdrCls(activeSort,'consumer_id')}`} onClick={() => mkSort(setActiveSort)('consumer_id')}>Consumer <span className="text-[10px]">{sortIcon(activeSort,'consumer_id')}</span></div>
+                            <div className={`col-span-3 ${hdrCls(activeSort,'consumer_id')}`} onClick={() => mkSort(setActiveSort)('consumer_id')} title="The identity that opened the session and pays for it. For B2B services this is the business; the users behind it are not visible to the node.">Consumer <span className="text-[10px]">{sortIcon(activeSort,'consumer_id')}</span></div>
                             <div className={`col-span-1 ${hdrCls(activeSort,'consumer_country')}`} onClick={() => mkSort(setActiveSort)('consumer_country')}>🌍 <span className="text-[10px]">{sortIcon(activeSort,'consumer_country')}</span></div>
                             <div className={`col-span-1 ${hdrCls(activeSort,'service_type')}`} onClick={() => mkSort(setActiveSort)('service_type')}>Type <span className="text-[10px]">{sortIcon(activeSort,'service_type')}</span></div>
                             <div className={`col-span-1 ${hdrCls(activeSort,'duration')}`} onClick={() => mkSort(setActiveSort)('duration')}>Dur <span className="text-[10px]">{sortIcon(activeSort,'duration')}</span></div>
@@ -5684,7 +5719,7 @@ const MysteriumDashboard = () => {
 
                 <div>
                   <h4 className="text-emerald-400 font-semibold mb-1">Sessions &amp; Consumers</h4>
-                  <p className="text-slate-400"><strong className="text-slate-300">Tunnels</strong> — connected consumers. Mysterium creates one WireGuard interface (myst0, myst1…) per consumer, and the count reflects interfaces whose peer handshaked in the last ~3 minutes (the true "connected now" signal), so it tracks consumers coming and going. If the handshakes cannot be read (the toolkit helper is not installed yet — run <code className="bg-slate-800 px-1 rounded">./update.sh</code>), the count falls back to recent traffic and is marked "estimated". <strong className="text-slate-300">Active</strong> — the sessions the node itself has live in memory (its <code className="bg-slate-800 px-1 rounded">/events/state</code> stream), with their running traffic and earnings. If that stream cannot be read, the card says so and falls back to the stored session list. <strong className="text-slate-300">History</strong> — all pages loaded at startup and kept current: a session the node closes after it has left the newest page is re-read with its final record. Use the search box to find any wallet or session ID across the whole archive, and the Export controls to download the archive (or a single wallet's sessions) as CSV or TXT for the last 30/90 days or all history. <strong className="text-slate-300">Consumers</strong> — grouped by wallet, sortable, and sorted into groups by what the node recorded for them: paying consumers form the main list; <strong className="text-slate-300">Never paid this node</strong> lists consumers that received data (1 MB or more) and paid nothing beyond a token amount, with the total free traffic served; <strong className="text-slate-300">Connection tests</strong> (a token amount at most, under 1 MB) and <strong className="text-slate-300">No traffic</strong> (nothing paid, nothing transferred) are folded away. Multiple sessions per consumer is normal — Mysterium reconnects frequently. All tabs are sortable.</p>
+                  <p className="text-slate-400"><strong className="text-slate-300">Consumer</strong> — the identity (0x…) that opened the session and pays for it. For a VPN user that is the user's own identity; for a B2B service (B2B VPN, scraping, data transfer) it is the identity of the business, and the people or systems that business sends through the tunnel cannot be seen by the node or the toolkit. The node keeps one session per consumer per service: a new session closes the consumer's earlier one on the same service, so one consumer holds two sessions at once only on two different services. <strong className="text-slate-300">↑ Out / ↓ In</strong> — every list counts from this node's side: Out is what the node sent to the consumer, In what it received, the same as the tunnel counters. <strong className="text-slate-300">Tunnels</strong> — Mysterium creates one WireGuard interface (myst0, myst1…) per session of a tunnel service (B2B quic_scraping uses none), and the count reflects interfaces whose peer handshaked in the last ~3 minutes (the true "connected now" signal), so it tracks consumers coming and going. If the handshakes cannot be read (the toolkit helper is not installed yet — run <code className="bg-slate-800 px-1 rounded">./update.sh</code>), the count falls back to recent traffic and is marked "estimated". <strong className="text-slate-300">Active</strong> — the sessions the node itself has live in memory (its <code className="bg-slate-800 px-1 rounded">/events/state</code> stream), with their running traffic and earnings. If that stream cannot be read, the card says so and falls back to the stored session list. <strong className="text-slate-300">History</strong> — all pages loaded at startup and kept current: a session the node closes after it has left the newest page is re-read with its final record. Use the search box to find any wallet or session ID across the whole archive, and the Export controls to download the archive (or a single wallet's sessions) as CSV or TXT for the last 30/90 days or all history. <strong className="text-slate-300">Consumers</strong> — grouped by wallet, sortable, and sorted into groups by what the node recorded for them: paying consumers form the main list; <strong className="text-slate-300">Never paid this node</strong> lists consumers that received data (1 MB or more) and paid nothing beyond a token amount, with the total free traffic served; <strong className="text-slate-300">Connection tests</strong> (a token amount at most, under 1 MB) and <strong className="text-slate-300">No traffic</strong> (nothing paid, nothing transferred) are folded away. Many sessions per consumer over time is normal — Mysterium reconnects frequently. All tabs are sortable.</p>
                 </div>
 
                 <div>
@@ -5734,12 +5769,12 @@ const MysteriumDashboard = () => {
 
                 <div>
                   <h4 className="text-emerald-400 font-semibold mb-1">Node Quality &amp; Online Time</h4>
-                  <p className="text-slate-400"><strong className="text-slate-300">Quality Score</strong> — Discovery composite 0–3 (uptime × latency × bandwidth × packet loss). <strong className="text-slate-300">24h net</strong> = % time Discovery monitoring agent reached your node (matches mystnodes.com). <strong className="text-slate-300">Net Loss</strong> = % of monitoring probe packets dropped by Mysterium's Discovery agent — a network quality measurement, not an API error. <strong className="text-slate-300">Connected %</strong> = 100 − pkt loss (matches mystnodes.com connected bar). <strong className="text-slate-300">24h/30d local</strong> = toolkit-observed poll cycles. <strong className="text-slate-300">(Xd of 30)</strong> shows how many days of local data have built up. <strong className="text-slate-300">⚡ Test Node</strong> = live fresh probe, bypasses 10-minute cache.</p>
+                  <p className="text-slate-400"><strong className="text-slate-300">Quality Score</strong> — Mysterium's score from 0 to 3: the average of connection success, bandwidth, latency and uptime, times 3. At 1.8 or higher a node serves all services; at 0.5 or higher it still carries business (B2B) traffic; a node without enough data is set to 1.5. Green, amber and red follow these two thresholds. <strong className="text-slate-300">24h net</strong> = % time Discovery monitoring agent reached your node (matches mystnodes.com). <strong className="text-slate-300">Net Loss</strong> = % of monitoring probe packets dropped by Mysterium's Discovery agent — a network quality measurement, not an API error. <strong className="text-slate-300">Connected %</strong> = 100 − pkt loss (matches mystnodes.com connected bar). <strong className="text-slate-300">24h/30d local</strong> = toolkit-observed poll cycles. <strong className="text-slate-300">(Xd of 30)</strong> shows how many days of local data have built up. <strong className="text-slate-300">⚡ Test Node</strong> = live fresh probe, bypasses 10-minute cache.</p>
                 </div>
 
                 <div>
                   <h4 className="text-slate-300 font-semibold mb-1">Data Traffic Card</h4>
-                  <p className="text-slate-400"><strong className="text-slate-300">Today</strong> = live from vnstat. <strong className="text-slate-300">7d · 30d · 90d · 1y · All</strong> = from traffic_history.db (SQLite). At first start, all historical vnstat monthly data is auto-imported — history goes back to when vnstat was installed. The database grows ~1 KB/day and is migrated automatically between versions.</p>
+                  <p className="text-slate-400"><strong className="text-slate-300">Today</strong> = live from vnstat. <strong className="text-slate-300">7d · 30d · 90d · 1y · All</strong> = from traffic_history.db (SQLite). At first start, all historical vnstat monthly data is auto-imported — history goes back to when vnstat was installed. The database grows ~1 KB/day and is migrated automatically between versions. The NIC figures count the physical interfaces only and name the one that carried the most this month; Tailscale, Docker, bridges and other tunnels are left out, because their traffic also crosses the physical interface. VPN figures are the node's own myst tunnels.</p>
                 </div>
 
                 <div>
@@ -5751,7 +5786,9 @@ const MysteriumDashboard = () => {
                     <strong className="text-slate-300">1</strong> — Install the toolkit on every node machine with <code className="bg-slate-800 px-1 rounded">sudo ./setup.sh</code>. There are no install types: setup detects the node itself. A machine without a node can be a fleet master too — choose "no node here" when setup asks.<br/>
                     <strong className="text-slate-300">2</strong> — On the machine you want as your control screen, use <strong className="text-violet-300">⊕ Add Node</strong> in the fleet header. Enter the other machine's toolkit address, <code className="bg-slate-800 px-1 rounded">http://NODE_IP:5000</code> (just the IP works too), and its <strong className="text-slate-300">toolkit API key</strong> — shown at the end of setup on that machine, and in its <code className="bg-slate-800 px-1 rounded">config/setup.json</code> → <code className="bg-slate-800 px-1 rounded">dashboard_api_key</code>. <strong className="text-slate-300">⚡ Test Connection</strong> checks both. The fleet view opens by itself after the first node is added.<br/>
                     <strong className="text-slate-300">3</strong> — Connect the machines over your LAN or Tailscale. Do not forward port 5000 on your router: the fleet traffic carries API keys.<br/><br/>
-                    The list is kept in <code className="bg-slate-800 px-1 rounded">config/nodes.json</code> on the master (hot-reloaded within 30s if you edit it by hand), with a safety copy outside the install directory.<br/>
+                    A toolkit set up with a username and password is added with that login instead of a key. A node gives its fleet data only to a master that sends its key or login — on the local network too.<br/>
+                    <strong className="text-slate-300">One node per public IP</strong> — Mysterium accepts one node per public IP address; the others on it may show as offline and earn no rewards. The address that counts is the one the internet sees (your router's), not a Tailscale or LAN address. When two or more nodes report the same public IP, the fleet page names them.<br/>
+                    The list is kept in <code className="bg-slate-800 px-1 rounded">config/nodes.json</code> on the master (mode 600 — it holds the keys; hot-reloaded within 30s if you edit it by hand), with a safety copy outside the install directory.<br/>
                     <span className="text-amber-400">Fleet mode is in beta — verify port reachability before relying on it in production.</span>
                   </p>
                 </div>
@@ -5781,7 +5818,7 @@ const MysteriumDashboard = () => {
 
                 <div>
                   <h4 className="text-emerald-400 font-semibold mb-1">Updating the Toolkit</h4>
-                  <p className="text-slate-400"><strong className="text-slate-300">Fleet update button</strong> — in the fleet dashboard, each node card shows an <strong className="text-slate-300">↑ Update</strong> button when a newer version exists on the branch <em>that node</em> is on — each node reports this itself, so a node on main is never offered a dev version, and a node newer than the master is never offered an older one. Clicking it triggers a remote update on that node: git pull → pip deps → frontend rebuild → service restart. An <strong className="text-slate-300">↑ Update All</strong> button updates all nodes in parallel. <strong className="text-slate-300">Automatic updates</strong> — a systemd timer checks hourly whether the VERSION on your branch differs from the installed one, and runs the update if it does. It follows the branch the install is checked out on, so an install on <code className="bg-slate-800 px-1 rounded">main</code> only moves when a release is merged there. Since v1.4.23 it states in the journal what it decided — <code className="bg-slate-800 px-1 rounded">journalctl -u mysterium-toolkit-update</code> — rather than reporting success over work it skipped. Turn it off with the auto-update toggle in the header.</p>
+                  <p className="text-slate-400"><strong className="text-slate-300">Fleet update button</strong> — in the fleet dashboard, each node card shows an <strong className="text-slate-300">↑ Update</strong> button when a newer version exists on the branch <em>that node</em> is on — each node reports this itself, so a node on main is never offered a dev version, and a node newer than the master is never offered an older one. Clicking it triggers a remote update on that node: git pull → pip deps → frontend rebuild → service restart. On an install that runs as a user it starts the same service the hourly timer starts, so its output is in that journal; if it cannot start, the button says why. Only a new version number starts an update — a commit that keeps the number is installed with the next release, or with <code className="bg-slate-800 px-1 rounded">./update.sh</code> by hand. An <strong className="text-slate-300">↑ Update All</strong> button updates all nodes in parallel. <strong className="text-slate-300">Automatic updates</strong> — a systemd timer checks hourly whether the VERSION on your branch differs from the installed one, and runs the update if it does. It follows the branch the install is checked out on, so an install on <code className="bg-slate-800 px-1 rounded">main</code> only moves when a release is merged there. Since v1.4.23 it states in the journal what it decided — <code className="bg-slate-800 px-1 rounded">journalctl -u mysterium-toolkit-update</code> — rather than reporting success over work it skipped. Turn it off with the auto-update toggle in the header.</p>
                   <p className="text-slate-400 mt-1"><strong className="text-slate-300">Manual update</strong> — run <code className="bg-slate-800 px-1 rounded">./update.sh</code> from the toolkit directory. It runs its system steps as root by itself and everything else — git, pip, npm, the backend — as you; with sudo it does the same. If it updates itself it re-runs with the new version, so seeing the banner twice is expected. <code className="bg-slate-800 px-1 rounded">config/setup.json</code> and <code className="bg-slate-800 px-1 rounded">config/nodes.json</code> are backed up before pull and restored automatically.</p>
                 </div>
 
@@ -7234,11 +7271,8 @@ const NodeQualityCard = ({ nodeQuality: q, nodeStatus, backendUrl, authHeaders, 
     setTesting(false);
   };
 
-  // Quality score color — 0-1: red, 1-1.8: amber, 1.8-3: green
-  const scoreColor = score == null ? 'text-slate-500'
-    : score >= 1.8 ? 'text-green-400'
-    : score >= 1.0 ? 'text-amber-400'
-    : 'text-red-400';
+  // Quality score colour — Mysterium's thresholds, see QUALITY_ALL / QUALITY_B2B
+  const scoreColor = qualityClass(score);
 
   // Score bars (0=none, 1=1bar, 2=2bars, 3=3bars — NodeUI thresholds)
   const scoreBars = score == null ? 0 : score > 2 ? 3 : score > 1 ? 2 : score > 0 ? 1 : 0;
@@ -7348,7 +7382,7 @@ const NodeQualityCard = ({ nodeQuality: q, nodeStatus, backendUrl, authHeaders, 
                 {testResult.quality_score != null && (
                   <div className="bg-slate-800/50 rounded p-1.5">
                     <div className="text-slate-400 text-xs">Score</div>
-                    <div className={`font-semibold ${testResult.quality_score >= 1.8 ? 'text-green-400' : testResult.quality_score >= 1.0 ? 'text-amber-400' : 'text-red-400'}`}>
+                    <div className={`font-semibold ${qualityClass(testResult.quality_score)}`} title={QUALITY_HELP}>
                       {testResult.quality_score.toFixed(2)} / 3.00
                     </div>
                    </div>
@@ -7439,6 +7473,17 @@ const NodeQualityCard = ({ nodeQuality: q, nodeStatus, backendUrl, authHeaders, 
             {upNet != null && <UptimeBar pct={upNet} label="24h net" />}
             {up24 != null && <UptimeBar pct={up24} label="24h local" />}
             {up30 != null && <UptimeBar pct={up30} label={localLabel30d} />}
+            {/* v1.4.89: MystNodes rewards give uptime points from 14 hours a day (help.mystnodes.com, rewards system). */}
+            {(upNet ?? up24) != null && (() => {
+              const hrs = (upNet ?? up24) * 24 / 100;
+              const ok = hrs >= 14;
+              return (
+                <div className={`text-[10px] mt-1 ${ok ? 'text-slate-500' : 'text-amber-400/80'}`}
+                     title="MystNodes rewards: a node earns uptime points when it is online at least 14 hours a day.">
+                  {ok ? '✓' : '⚠'} {hrs.toFixed(1)} h online in 24 h — rewards need 14 h a day
+                </div>
+              );
+            })()}
             {/* Packet Loss + Connected % — two rows */}
             {plNet != null && (() => {
               const connPct = Math.max(0, 100 - plNet);
@@ -7495,7 +7540,7 @@ const NodeQualityCard = ({ nodeQuality: q, nodeStatus, backendUrl, authHeaders, 
             })().map((s, i) => (
               <div key={fmtType(s.service_type) || i} className="text-xs bg-slate-800 border border-slate-700 rounded px-2 py-1">
                 <span className="text-slate-400 mr-1">{fmtType(s.service_type)}</span>
-                {s.quality_score != null && <span className={`font-medium mr-1 ${s.quality_score >= 1.8 ? 'text-green-400' : s.quality_score >= 1 ? 'text-amber-400' : 'text-red-400'}`}>{s.quality_score.toFixed(2)}</span>}
+                {s.quality_score != null && <span className={`font-medium mr-1 ${qualityClass(s.quality_score)}`} title={QUALITY_HELP}>{s.quality_score.toFixed(2)}</span>}
                 {s.latency_ms != null && s.latency_ms > 0 && <span className="text-slate-500">{Math.round(s.latency_ms)}ms</span>}
                 {s.uptime_net_pct != null && <span className="text-slate-500 ml-1">{s.uptime_net_pct.toFixed(0)}%↑</span>}
                 {s.monitoring_failed && <span className="text-red-500 ml-1">✗</span>}
@@ -8600,6 +8645,12 @@ const SettlementHistoryCard = ({ backendUrl, authHeaders }) => {
                       <span className="text-slate-600 ml-1">/ ${(walletBalance * mystPrice.usd).toFixed(2)}</span>
                     </div>
                   )}
+                  {/* v1.4.89: MystNodes rewards give holding points from 100 MYST in the
+                      wallet connected to the MystNodes account (help.mystnodes.com). */}
+                  <div className="text-[10px] text-slate-600 mt-0.5"
+                       title="MystNodes rewards: holding points need at least 100 MYST in the wallet connected to your MystNodes account. This is the node's payout wallet; it counts only if it is that wallet.">
+                    {walletBalance >= 100 ? '✓ 100 MYST or more' : 'under 100 MYST'} — the holding minimum for MystNodes rewards
+                  </div>
                 </>
               : hasData
                 ? <div className="text-slate-500 text-xs">

@@ -79,7 +79,9 @@ class VpnTrafficSnapshot:
             try:
                 per_nic = psutil.net_io_counters(pernic=True)
                 for name, c in per_nic.items():
-                    if any(name.startswith(p) for p in ('myst', 'wg', 'tun')):
+                    # v1.4.89: only the node's own tunnels, as in VPN_IFACE_PREFIXES
+                    # (v1.4.87). wg*/tun* are the machine's own VPNs, not the node's.
+                    if name.startswith('myst'):
                         rx_total += c.bytes_recv
                         tx_total += c.bytes_sent
                         iface_details[name] = {
@@ -785,7 +787,17 @@ def _load_nodes_json():
     for p in NODES_JSON_PATHS:
         if p.exists():
             try:
-                mtime = p.stat().st_mtime
+                _st = p.stat()
+                mtime = _st.st_mtime
+                # v1.4.89: nodes.json holds the nodes' keys and passwords; an older
+                # save left it readable for every user of the machine.
+                if _st.st_mode & 0o077:
+                    try:
+                        os.chmod(p, 0o600)
+                        logger.info(f"{p}: permissions set to 0600 (it holds the fleet's API keys)")
+                    except OSError as _ce:
+                        logger.warning(f"{p} is readable for other users and could not be "
+                                       f"restricted: {_ce}")
                 with open(p) as f:
                     data = json.load(f)
                 nodes = data if isinstance(data, list) else data.get('nodes', [])
@@ -955,6 +967,13 @@ elif node_api_from_env:
     NODE_API_URLS = [_normalize_url(node_api_from_env)]
 else:
     NODE_API_URLS = [f"http://{node_host}:{node_port}"]
+
+# v1.4.89: a toolkit set up without a node of its own (local_node: false) has no
+# local node to read. With localhost:4050 in this list the collector, the session
+# store and the identity reads asked a node that is not there, with warnings
+# every two minutes. Every loop over this list is then simply empty.
+if NO_LOCAL_NODE:
+    NODE_API_URLS = []
 
 # Try loading nodes.json — overrides all above if found
 reload_node_registry()
@@ -1934,10 +1953,22 @@ def require_auth(f):
     """Decorator for API authentication.
     Local requests (127.0.0.1, ::1) always bypass auth — this is a local monitoring tool.
     Auth is only enforced for remote/network access."""
+    return _auth_decorator(f, lan_ok=True)
+
+
+def require_auth_peer(f):
+    """Like require_auth, but only this machine itself goes without credentials
+    (v1.4.89). For /peer/data, which carries everything a fleet master shows:
+    on the local network it used to be answered to any device without a key.
+    A master added with Add Node always sends its key or login."""
+    return _auth_decorator(f, lan_ok=False)
+
+
+def _auth_decorator(f, lan_ok):
     @wraps(f)
     def decorated_function(*args, **kwargs):
         # Always allow localhost — no reason to auth against yourself
-        if is_local_request():
+        if (is_local_request() if lan_ok else _client_ip() in ('127.0.0.1', '::1')):
             return f(*args, **kwargs)
 
         ip = _client_ip()
@@ -2007,21 +2038,44 @@ def is_local_request():
         return check_addr in ('127.0.0.1', '::1', 'localhost')
 
     # Local mode: full RFC1918 is trusted (home LAN, local network)
+    # v1.4.89: by address, not by text. "172.2" and "172.3" also matched public
+    # addresses such as 172.32.x.x and 172.217.x.x; 172.16.0.0/12 ends at 172.31.
     def _is_local(addr):
-        return (addr in ('127.0.0.1', '::1', 'localhost') or
-                addr.startswith('192.168.') or
-                addr.startswith('10.') or
-                addr.startswith('172.16.') or
-                addr.startswith('172.17.') or
-                addr.startswith('172.18.') or
-                addr.startswith('172.19.') or
-                addr.startswith('172.2') or
-                addr.startswith('172.3'))
+        if addr in ('127.0.0.1', '::1', 'localhost'):
+            return True
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            return False
+        return ip.is_loopback or (ip.version == 4 and any(
+            ip in ipaddress.ip_network(net)
+            for net in ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')))
 
     return _is_local(check_addr)
 
 
 # ============ METRIC COLLECTION ============
+
+# v1.4.89: interfaces that are not a physical NIC and not the node's own tunnel.
+# Their traffic also crosses the physical NIC, so they stay out of the NIC total.
+_VIRTUAL_IFACE_PREFIXES = ('lo', 'docker', 'br-', 'veth', 'virbr', 'tailscale', 'wg', 'tun',
+                           'tap', 'zt', 'vnet', 'lxc', 'cni', 'flannel', 'kube')
+
+# v1.4.89: how often the WireGuard handshakes are read through sudo (see
+# MetricsCollector._wg_recent_handshake_ifaces).
+WG_HANDSHAKE_READ_SECS = 30
+
+# v1.4.89: which session field holds which direction. The node counts a
+# provider session's bytes from the consumer's side: in the WireGuard stats
+# publisher "Up" is what the provider sent, and the session store files Up as
+# DataReceived (services/wireguard/service/stats_publisher.go,
+# consumer/session/session_storage.go). So `bytes_received` is what this node
+# SENT to the consumer and `bytes_sent` what it RECEIVED. Everything the
+# dashboard shows is from this node's side, like the tunnel counters
+# (Out = sent to consumers), so the two are read through these names.
+_NODE_OUT_FIELD = 'bytes_received'   # sent by this node to the consumer
+_NODE_IN_FIELD = 'bytes_sent'        # received by this node from the consumer
+
 
 class SessionStore:
     """Full session history store with pagination support.
@@ -2433,6 +2487,8 @@ class TequilaCache:
         """Fetch /services for all nodes. Sessions handled separately by SessionStore.
         SAFETY: Only replaces cache if at least one call succeeded."""
         cls._headers = headers
+        if not NODE_API_URLS:   # v1.4.89: no local node — nothing to read, nothing failed
+            return
         new_data = {}
         for node_url in NODE_API_URLS:
             try:
@@ -2929,6 +2985,8 @@ def _node_process_start_iso():
     The source is kept in _node_start_state and reported in the sessions payload.
     """
     now = datetime.now(timezone.utc)
+    if NO_LOCAL_NODE:   # v1.4.89: no node here to ask, nothing left open by one
+        return now.isoformat()
     with _node_start_lock:
         st = _node_start_state
         # Two callers per collector cycle; one healthcheck serves both.
@@ -3446,8 +3504,10 @@ class SessionDB:
                     'status':           r['status'] or '',
                     'started':          r['started_at'] or '',
                     'duration_secs':    int(r['duration_secs'] or 0),
-                    'data_out':         round(int(r['bytes_sent'] or 0) / (1024 * 1024), 2),
-                    'data_in':          round(int(r['bytes_received'] or 0) / (1024 * 1024), 2),
+                    # v1.4.89: the node counts a session's bytes from the consumer's
+                    # side (see _NODE_OUT_FIELD); Out is what this node sent.
+                    'data_out':         round(int(r['bytes_received'] or 0) / (1024 * 1024), 2),
+                    'data_in':          round(int(r['bytes_sent'] or 0) / (1024 * 1024), 2),
                     'data_total':       round((int(r['bytes_sent'] or 0) + int(r['bytes_received'] or 0)) / (1024 * 1024), 2),
                     'tokens':           tokens,
                     'earnings_myst':    round(tokens / 1e18, 8),
@@ -5101,8 +5161,8 @@ class MetricsCollector:
                 for _s in TequilaCache.get_all_sessions():
                     if _s.get('service_type', '').lower() in MetricsCollector.INTERNAL_SERVICE_TYPES:
                         continue
-                    sess_rx += int(_s.get('bytes_received', 0))
-                    sess_tx += int(_s.get('bytes_sent', 0))
+                    sess_rx += int(_s.get(_NODE_IN_FIELD, 0))
+                    sess_tx += int(_s.get(_NODE_OUT_FIELD, 0))
                 today_rx = sess_rx
                 today_tx = sess_tx
                 month_rx = sess_rx
@@ -5118,8 +5178,8 @@ class MetricsCollector:
                     continue
                 tokens = int(session.get('tokens', 0))
                 if tokens > 0:
-                    paid_in += int(session.get('bytes_received', 0))
-                    paid_out += int(session.get('bytes_sent', 0))
+                    paid_in += int(session.get(_NODE_IN_FIELD, 0))
+                    paid_out += int(session.get(_NODE_OUT_FIELD, 0))
 
             result = {
                 # Data source indicator
@@ -5314,8 +5374,8 @@ class MetricsCollector:
             _live = _live_sessions_view(NODE_API_URLS)
             for session in TequilaCache.get_all_sessions():
                 tokens = int(session.get('tokens', 0))
-                b_in = int(session.get('bytes_received', 0))
-                b_out = int(session.get('bytes_sent', 0))
+                b_in = int(session.get(_NODE_IN_FIELD, 0))
+                b_out = int(session.get(_NODE_OUT_FIELD, 0))
                 service_type = session.get('service_type', 'unknown')
                 status = session.get('status', '')
                 session_id = session.get('id', '')
@@ -5410,8 +5470,8 @@ class MetricsCollector:
                     if _ls is not None:
                         is_active, is_stale = True, False
                         try:
-                            b_in = max(b_in, int(_ls.get('bytes_received') or 0))
-                            b_out = max(b_out, int(_ls.get('bytes_sent') or 0))
+                            b_in = max(b_in, int(_ls.get(_NODE_IN_FIELD) or 0))
+                            b_out = max(b_out, int(_ls.get(_NODE_OUT_FIELD) or 0))
                             tokens = max(tokens, int(_ls.get('tokens') or 0))
                         except (TypeError, ValueError):
                             pass
@@ -5539,22 +5599,19 @@ class MetricsCollector:
             # throughput. `tunnels_without_session` (computed in the return) tells the UI
             # how many live tunnels exist without a reported active session.
 
-            # Reconnect ghost de-duplication.
-            # Mysterium only uses "New" and "Completed" statuses. When a consumer
-            # disconnects without a clean teardown the old session stays "New"
-            # while a new "New" session is created on reconnect — both appear active.
-            # Sessions are already sorted newest-first within active, so the first
-            # occurrence of each (consumer_id, service_type) pair is the live tunnel;
-            # any later occurrence is a ghost from an incomplete disconnect.
-            # Exception: scraping and data_transfer clients legitimately open multiple
-            # parallel connections from the same wallet — do not ghost-mark those.
-            PARALLEL_OK_TYPES = {'scraping', 'quic_scraping', 'data_transfer'}
+            # Reconnect ghost de-duplication — only for the stored list.
+            # The node keeps one session per consumer per service: starting a
+            # session closes that consumer's earlier sessions on the same service
+            # (clearStaleSession, core/service/session_manager.go), for every
+            # service type. Its live list therefore never holds two; the stored
+            # list can, because a session that ended without a clean close stays
+            # "New" there. Sessions are sorted newest-first within active, so the
+            # first (consumer_id, service_type) pair is the live one. With the live
+            # list (v1.4.55) "active" already comes from the node itself.
             seen_active = set()
-            for s in sessions:
+            for s in (sessions if _live is None else []):
                 if not s['is_active']:
                     continue
-                if s.get('service_type', '').lower() in PARALLEL_OK_TYPES:
-                    continue  # parallel connections are normal for B2B services
                 key = (s.get('consumer_id', ''), s.get('service_type', ''))
                 if key in seen_active:
                     s['is_active'] = False
@@ -6451,6 +6508,7 @@ class MetricsCollector:
             nic_month_rx = 0
             nic_month_tx = 0
             nic_name = None
+            nic_best = -1
 
             vpn_today_rx = 0
             vpn_today_tx = 0
@@ -6504,13 +6562,21 @@ class MetricsCollector:
                     vpn_month_tx += mon_tx
                     if day_rx + day_tx + mon_rx + mon_tx > 0:
                         has_vpn_vnstat = True
+                elif iface_name.startswith(_VIRTUAL_IFACE_PREFIXES):
+                    # v1.4.89: tailscale0, docker0, bridges, veth, other tunnels.
+                    # Their traffic also crosses the physical NIC, so adding it
+                    # counted those bytes twice.
+                    continue
                 else:
-                    # Physical NIC (eno1, eth0, etc.)
+                    # Physical NIC (eno1, eth0, wlan0, …)
                     nic_today_rx += day_rx
                     nic_today_tx += day_tx
                     nic_month_rx += mon_rx
                     nic_month_tx += mon_tx
-                    if nic_name is None and not iface_name.startswith(('lo', 'docker', 'br-', 'veth')):
+                    # v1.4.89: name the NIC that carried the most this month, not the
+                    # first one listed — that was an unplugged enp7s0 on a laptop on wifi.
+                    if mon_rx + mon_tx > nic_best:
+                        nic_best = mon_rx + mon_tx
                         nic_name = iface_name
 
             return {
@@ -6589,7 +6655,7 @@ class MetricsCollector:
                 best_nic = None
                 best_total = 0
                 for name, counters in per_nic.items():
-                    if name == 'lo' or name.startswith(('myst', 'wg', 'tun', 'docker', 'veth', 'br-')):
+                    if name.startswith(('myst',) + _VIRTUAL_IFACE_PREFIXES):
                         continue
                     total = counters.bytes_recv + counters.bytes_sent
                     if total > best_total:
@@ -7203,6 +7269,8 @@ class MetricsCollector:
     _prev_iface_stats = {}   # {iface_name: {'rx': bytes, 'tx': bytes, 'time': timestamp}}
     _wg_handshake_ages = {}  # {iface_name: seconds since the latest handshake} (v1.4.75)
 
+    _wg_hs_read = None   # (time, myst interfaces, output) of the last `wg show` read
+
     @staticmethod
     def _wg_recent_handshake_ifaces(max_age=180):
         """Return the set of WireGuard interfaces whose peer handshaked within
@@ -7216,14 +7284,30 @@ class MetricsCollector:
         and over-count interfaces kept warm only by keepalives.
         """
         try:
-            import subprocess as _sp
-            r = _priv.run_read([_priv.ROOT, 'wg', 'show', 'all', 'latest-handshakes'], timeout=5)
-            if r.returncode != 0 or not r.stdout.strip():
-                return None
+            # v1.4.89: read at most every WG_HANDSHAKE_READ_SECS, and at once when a
+            # myst interface comes or goes. This ran every collection cycle (3 s):
+            # each read is a sudo call, and sudo writes its session lines to the
+            # journal — about 1,200 calls and 3,600 journal lines an hour, a load on
+            # a Pi's SD card. Handshakes renew about every 2 minutes, so a 30-second
+            # old reading changes nothing in what the dashboard shows.
             now = time.time()
+            try:
+                ifaces = tuple(sorted(n for n in psutil.net_io_counters(pernic=True)
+                                      if n.startswith(MetricsCollector.VPN_IFACE_PREFIXES)))
+            except Exception:
+                ifaces = None
+            cached = MetricsCollector._wg_hs_read
+            if cached and ifaces == cached[1] and now - cached[0] < WG_HANDSHAKE_READ_SECS:
+                out = cached[2]
+            else:
+                r = _priv.run_read([_priv.ROOT, 'wg', 'show', 'all', 'latest-handshakes'], timeout=5)
+                out = r.stdout if r.returncode == 0 and r.stdout.strip() else None
+                MetricsCollector._wg_hs_read = (now, ifaces, out)
+            if not out:
+                return None
             active = set()
             ages = {}
-            for line in r.stdout.splitlines():
+            for line in out.splitlines():
                 parts = line.split('\t')
                 if len(parts) < 3:
                     parts = line.split()
@@ -8140,6 +8224,10 @@ def _live_session_listener(node_url):
 
 
 def _start_live_session_listeners():
+    # v1.4.89: not without a local node — the listener reconnected to a node
+    # that is not there every minute, with a warning each time.
+    if NO_LOCAL_NODE:
+        return
     for url in NODE_API_URLS:
         Thread(target=_live_session_listener, args=(url,), daemon=True,
                name=f'live-sessions-{url}').start()
@@ -8561,8 +8649,8 @@ def _collect_single_node(node_entry, detail=True):
                     is_active = s.get('status', '').lower() not in ('completed', 'closed', '')
                     tokens    = int(s.get('tokens', 0))
                     myst_val  = tokens / 1e18
-                    b_in      = int(s.get('bytes_received', 0))
-                    b_out     = int(s.get('bytes_sent', 0))
+                    b_in      = int(s.get(_NODE_IN_FIELD, 0))
+                    b_out     = int(s.get(_NODE_OUT_FIELD, 0))
                     data_mb   = (b_in + b_out) / (1024 * 1024)
                     # v1.4.47: orphan rule, the same one the local path uses since
                     # v1.4.38. A session is left behind only when it started before
@@ -8754,9 +8842,26 @@ def _build_fleet_aggregate():
             'node_quality':     n.get('node_quality', {}),
             'resources':        n.get('resources', {}),
         } for n in nodes],
+        'shared_ip_groups': _shared_public_ip_groups(nodes),
         'timestamp': datetime.now().isoformat(),
     }
     return agg
+
+
+def _shared_public_ip_groups(nodes):
+    """Online nodes that report the same public IP (v1.4.89).
+
+    Mysterium accepts one node per public IP; the others may show as offline and
+    earn no rewards. The IP is the one each node reports itself (its
+    /connection/ip, the address the internet sees) — never a Tailscale or LAN
+    address, which differ per machine even when they share one router."""
+    by_ip = {}
+    for n in nodes:
+        ip = str(n.get('ip') or n.get('node_status', {}).get('ip') or '').strip()
+        if not ip or n.get('status') != 'online':
+            continue
+        by_ip.setdefault(ip, []).append(n.get('label') or n.get('node_id') or '?')
+    return [{'ip': ip, 'nodes': labels} for ip, labels in by_ip.items() if len(labels) > 1]
 
 
 def _fleet_forget_removed():
@@ -9086,9 +9191,11 @@ def start_collector():
         except Exception as e:
             logger.error(f"SessionStore startup fetch error: {e}")
 
-    # Always launch the startup session fetch regardless of mode
-    startup_thread = Thread(target=_startup_session_fetch, daemon=True, name='session-history-fetch')
-    startup_thread.start()
+    # The startup session fetch reads this machine's own node; a toolkit set up
+    # without one (local_node: false) has none to read (v1.4.89).
+    if not NO_LOCAL_NODE:
+        startup_thread = Thread(target=_startup_session_fetch, daemon=True, name='session-history-fetch')
+        startup_thread.start()
 
     if MULTI_NODE_MODE:
         # Multi-node: run fleet collector AND local single-node collector
@@ -9962,7 +10069,9 @@ def system_update():
 
         for candidate in [f'{real_home}/.ssh/github_key', f'{real_home}/.ssh/id_ed25519', f'{real_home}/.ssh/id_rsa']:
             if Path(candidate).exists():
-                env['GIT_SSH_COMMAND'] = f'ssh -i {candidate} -o StrictHostKeyChecking=no -o BatchMode=yes'
+                # v1.4.89: accept-new trusts a host key the first time and refuses a
+                # changed one; "no" accepted any key, also a changed one.
+                env['GIT_SSH_COMMAND'] = f'ssh -i {candidate} -o StrictHostKeyChecking=accept-new -o BatchMode=yes'
                 break
 
         env['PATH'] = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:' + env.get('PATH', '')
@@ -9971,19 +10080,35 @@ def system_update():
             lf.write(f'[toolkit] Update triggered at {time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())}\n')
 
         is_root = os.getuid() == 0
-        in_docker = Path('/.dockerenv').exists() or (
-            Path('/proc/1/cgroup').exists() and
-            'docker' in Path('/proc/1/cgroup').read_text(errors='ignore')
-        )
 
-        if in_docker:
-            # Docker: git pull then exit — Docker --restart=always restarts with new code
-            cmd = (
-                f'sleep 1 && cd {toolkit_dir} && git pull >> {log_file} 2>&1'
-                f' && echo "[toolkit] Docker: exiting for container restart" >> {log_file}'
-                f' && kill {os.getpid()}'
-            )
-        elif is_root:
+        # v1.4.89: a non-root install starts the auto-update service through the
+        # helper. It used `systemd-run --scope --user`, which needs the user's
+        # own systemd session; a system service has none, so the call failed and
+        # nothing checked it — the button said "Update started" and only the log's
+        # first line appeared. The auto-update service is the unit the hourly
+        # timer starts: it runs update.sh in its own cgroup, so stopping this
+        # service does not stop the update.
+        if not is_root and shutil.which('systemctl'):
+            rc, _out, err = _priv.run('update-start', timeout=15)
+            with open(log_file, 'a') as lf:
+                if rc == 0:
+                    lf.write('[toolkit] Started mysterium-toolkit-update.service — its output is in '
+                             'the journal: journalctl -u mysterium-toolkit-update -n 50\n')
+                else:
+                    lf.write(f'[toolkit] Could not start the update: {err.strip() or "rc=" + str(rc)}\n')
+            if rc != 0:
+                logger.warning(f"system/update: helper update-start failed rc={rc}: {err.strip()[:200]}")
+                return jsonify({'success': False,
+                                'error': (err.strip() or f'helper returned {rc}')
+                                         + ' — run ./update.sh on this machine'}), 200
+            logger.info("system/update: started mysterium-toolkit-update.service")
+            return jsonify({'success': True, 'message': 'Update started — toolkit will restart shortly'}), 200
+
+        # v1.4.89: no separate container path. It ran only `git pull` and then
+        # killed the backend — no Python packages, no frontend build, no helper —
+        # and the toolkit has no container image of its own. Inside a container
+        # with systemd the paths above and below work as on any machine.
+        if is_root:
             # Root install (VPS): run full update.sh — handles git pull, pip, npm build, restart
             cmd = f'sleep 1 && cd {toolkit_dir} && bash {update_script} >> {log_file} 2>&1'
         else:
@@ -9997,13 +10122,13 @@ def system_update():
         # When systemctl stop mysterium-toolkit is called inside update.sh,
         # systemd kills ALL processes in the cgroup (KillMode=control-group default),
         # including update.sh itself — causing the update to abort at the restart step.
+        # A user install without systemd (handled above when it has systemd)
+        # starts update.sh directly, in a session of its own.
         try:
-            if is_root:
-                launcher = ['systemd-run', '--scope', '-u', 'mysterium-toolkit-update',
-                            'bash', '-c', cmd]
-            else:
-                launcher = ['systemd-run', '--scope', '--user', '-u', 'mysterium-toolkit-update',
-                            'bash', '-c', cmd]
+            if not is_root:
+                raise RuntimeError('no systemd scope for a user install')
+            launcher = ['systemd-run', '--scope', '-u', 'mysterium-toolkit-update',
+                        'bash', '-c', cmd]
             subprocess.Popen(launcher, env=env,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception:
@@ -11538,10 +11663,13 @@ def get_fleet_config():
             nodes = []
         safe = []
         for n in nodes:
-            n2 = {k: v for k, v in n.items() if k != 'toolkit_api_key'}
+            n2 = {k: v for k, v in n.items() if k not in ('toolkit_api_key', 'toolkit_password')}
             key = n.get('toolkit_api_key') or ''
             n2['has_api_key']  = bool(key)
             n2['api_key_hint'] = key[-6:] if len(key) > 6 else ('•' * len(key))
+            # v1.4.89: a peer that logs in with a username and password — its
+            # password stays on the master, like the API key.
+            n2['has_password'] = bool(n.get('toolkit_password'))
             safe.append(n2)
         return jsonify({'nodes': safe, 'path': str(config_path)}), 200
     except Exception as e:
@@ -11630,13 +11758,26 @@ def save_fleet_config():
                         n['tls_cert_pem'] = Path(TLS_CERT).read_text()
                     except Exception as e:
                         return jsonify({'error': f'Could not read this toolkit\'s certificate: {e}'}), 500
-            if not n.get('toolkit_api_key'):
-                prev = by_id.get(n.get('id')) or by_url.get(n.get('toolkit_url'))
+            # v1.4.89: a peer can log in with a username and password instead of
+            # an API key (toolkits set up with userpass). An empty password on an
+            # edit means "unchanged", as for the key.
+            prev = by_id.get(n.get('id')) or by_url.get(n.get('toolkit_url'))
+            n.pop('has_password', None)
+            if n.get('toolkit_username') and not n.get('toolkit_password'):
+                prev_pw = (prev or {}).get('toolkit_password') or ''
+                if prev_pw and (prev or {}).get('toolkit_username') == n.get('toolkit_username'):
+                    n['toolkit_password'] = prev_pw
+            uses_password = bool(n.get('toolkit_username') and n.get('toolkit_password'))
+            if not uses_password:
+                n.pop('toolkit_username', None)
+                n.pop('toolkit_password', None)
+            if not n.get('toolkit_api_key') and not uses_password:
                 prev_key = (prev or {}).get('toolkit_api_key') or ''
                 if prev_key:
                     n['toolkit_api_key'] = prev_key
                 else:
-                    return jsonify({'error': f'Node {i+1} missing toolkit_api_key'}), 400
+                    return jsonify({'error': f'Node {i+1}: give its toolkit API key, or the '
+                                             f'username and password it logs in with'}), 400
 
             # v1.4.53: a certificate fetched in the Add/Edit form arrives as
             # tls_cert_pem. It is checked, written to config/tls/peers/<id>.pem
@@ -11665,9 +11806,28 @@ def save_fleet_config():
                 logger.warning(f"Node {n.get('id')}: TequilAPI url was https — corrected to http "
                                f"(the node API does not serve TLS)")
 
+        # v1.4.89: node ids must be unique — the id names the node in every
+        # route, its pinned certificate and its cached data. Two nodes with the
+        # same label used to get the same id, and one hid the other.
+        _seen_ids = set()
+        for n in nodes:
+            if n['id'] in _seen_ids:
+                return jsonify({'error': f'Two nodes have the id "{n["id"]}" — give this node another name.'}), 400
+            _seen_ids.add(n['id'])
+
         config_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(config_path, 'w') as f:
-            json.dump({'nodes': nodes}, f, indent=2)
+        # v1.4.89: written to a temporary file with mode 0600 and moved into
+        # place. nodes.json holds every node's API key or password; a new file
+        # used to get the default 0644, readable for every user of the machine.
+        fd, tmp = tempfile.mkstemp(dir=str(config_path.parent), prefix='.nodes.', suffix='.tmp')
+        try:
+            with os.fdopen(fd, 'w') as f:
+                json.dump({'nodes': nodes}, f, indent=2)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, config_path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
         # v1.4.59: every save updates the safety copy — an emptied fleet too, so
         # a fleet removed on purpose is not offered back after a reinstall.
         _fleet_backup_save(config_path)
@@ -11703,6 +11863,8 @@ def probe_fleet_node():
         body = request.get_json() or {}
         toolkit_url = body.get('toolkit_url', '').rstrip('/')
         api_key = body.get('toolkit_api_key', '')
+        username = (body.get('toolkit_username') or '').strip()
+        password = body.get('toolkit_password') or ''
 
         if not toolkit_url:
             return jsonify({'success': False, 'error': 'toolkit_url required'}), 400
@@ -11711,7 +11873,7 @@ def probe_fleet_node():
         # empty (the key never leaves the server), so fall back to the one already
         # stored for this node — otherwise Test Connection would answer 401 for a
         # node that is configured perfectly well.
-        if not api_key:
+        if not api_key and not (username and password):
             try:
                 _cp = _nodes_json_path or Path('config/nodes.json')
                 if _cp.exists():
@@ -11723,12 +11885,18 @@ def probe_fleet_node():
                              or next((n for n in _nodes if n.get('toolkit_url', '').rstrip('/') == toolkit_url), None)
                     if _match:
                         api_key = _match.get('toolkit_api_key', '') or ''
+                        if not password and _match.get('toolkit_username') == username:
+                            password = _match.get('toolkit_password', '') or ''
             except Exception as _e:
                 logger.warning(f"probe: could not read stored key: {_e}")
 
         headers = {}
         if api_key:
             headers['Authorization'] = f'Bearer {api_key}'
+        elif username and password:
+            # v1.4.89: a peer that logs in with a username and password.
+            import base64 as _b64
+            headers['Authorization'] = 'Basic ' + _b64.b64encode(f'{username}:{password}'.encode()).decode()
 
         # v1.4.4+: probing an https:// node used to fail with an SSL error that the UI
         # reported as "cannot reach node", because verify defaulted to CA validation
@@ -11782,7 +11950,7 @@ def probe_fleet_node():
             if alt:
                 return jsonify({'success': False, 'suggest_url': alt,
                                 'error': f'This node answers on {alt.split(":")[0].upper()}, not on the address given. Use {alt}'}), 200
-            return jsonify({'success': False, 'error': f'Cannot reach {toolkit_url} — check URL and port forwarding'}), 200
+            return jsonify({'success': False, 'error': f'Cannot reach {toolkit_url} — check the address and that this machine reaches it over your LAN or Tailscale'}), 200
 
         # Fetch peer/data for node info
         node_info = {}
@@ -12332,8 +12500,8 @@ def get_sessions_archive():
         out = []
         for r in rows:
             tokens = int(r.get('tokens', 0) or 0)
-            b_sent = int(r.get('bytes_sent', 0) or 0)
-            b_recv = int(r.get('bytes_received', 0) or 0)
+            b_sent = int(r.get(_NODE_OUT_FIELD, 0) or 0)   # sent by this node
+            b_recv = int(r.get(_NODE_IN_FIELD, 0) or 0)    # received by this node
             started = r.get('started_at', '') or ''
             started_fmt = ''
             if started:
@@ -12438,8 +12606,8 @@ def export_sessions():
             return jsonify({'error': f'export query failed: {e}'}), 200
 
         tot_earn = sum(int(r.get('tokens', 0) or 0) for r in rows) / 1e18
-        tot_out  = sum(int(r.get('bytes_sent', 0) or 0) for r in rows) / (1024 * 1024)
-        tot_in   = sum(int(r.get('bytes_received', 0) or 0) for r in rows) / (1024 * 1024)
+        tot_out  = sum(int(r.get(_NODE_OUT_FIELD, 0) or 0) for r in rows) / (1024 * 1024)
+        tot_in   = sum(int(r.get(_NODE_IN_FIELD, 0) or 0) for r in rows) / (1024 * 1024)
 
         period_label = 'all' if not days or days <= 0 else f'last-{days}d'
         stamp = datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')
@@ -12454,8 +12622,8 @@ def export_sessions():
                 w.writerow([
                     r.get('id', ''), r.get('started_at', ''), r.get('consumer_id', ''),
                     r.get('consumer_country', '') or '', r.get('service_type', '') or '',
-                    round(int(r.get('bytes_sent', 0) or 0) / (1024 * 1024), 3),
-                    round(int(r.get('bytes_received', 0) or 0) / (1024 * 1024), 3),
+                    round(int(r.get(_NODE_OUT_FIELD, 0) or 0) / (1024 * 1024), 3),
+                    round(int(r.get(_NODE_IN_FIELD, 0) or 0) / (1024 * 1024), 3),
                     round(int(r.get('tokens', 0) or 0) / 1e18, 6),
                     r.get('status', '') or '',
                 ])
@@ -12477,8 +12645,8 @@ def export_sessions():
                     f"{(r.get('consumer_id', '') or '')[:12]:<14} "
                     f"{(r.get('consumer_country', '') or '')[:3]:<3} "
                     f"{(r.get('service_type', '') or '')[:14]:<14} "
-                    f"{int(r.get('bytes_sent', 0) or 0) / (1024 * 1024):>10.2f} "
-                    f"{int(r.get('bytes_received', 0) or 0) / (1024 * 1024):>10.2f} "
+                    f"{int(r.get(_NODE_OUT_FIELD, 0) or 0) / (1024 * 1024):>10.2f} "
+                    f"{int(r.get(_NODE_IN_FIELD, 0) or 0) / (1024 * 1024):>10.2f} "
                     f"{int(r.get('tokens', 0) or 0) / 1e18:>12.6f} {r.get('status', '') or ''}"
                 )
             body, mime = "\n".join(L) + "\n", 'text/plain'
@@ -12628,8 +12796,8 @@ def sessions_by_wallet():
         tot_tokens = 0
         by_service = {}
         for r in rows:
-            b_out = int(r.get('bytes_sent', 0) or 0)
-            b_in  = int(r.get('bytes_received', 0) or 0)
+            b_out = int(r.get(_NODE_OUT_FIELD, 0) or 0)
+            b_in  = int(r.get(_NODE_IN_FIELD, 0) or 0)
             tok   = int(r.get('tokens', 0) or 0)
             tot_out += b_out; tot_in += b_in; tot_tokens += tok
             svc = r.get('service_type', '') or ''
@@ -14897,8 +15065,87 @@ def _node_config_health_locked():
     if not sub['checks']:
         sub['checks'].append({'name': 'Node config', 'status': 'ok',
                               'detail': 'only supported values are set'})
+
+    # v1.4.89: the node's log level and the size of the journal. Report only —
+    # the toolkit never changes how the node is started.
+    try:
+        _lv = _node_log_level()
+        if _lv:
+            level, source = _lv
+            jb = _journal_disk_bytes()
+            jtxt = ((f' Journal on disk: {jb / 1024**3:.1f} GB.' if jb >= 1024**3
+                     else f' Journal on disk: {jb / 1024**2:.0f} MB.') if jb else '')
+            if level in ('trace', 'debug'):
+                sub['checks'].append({
+                    'name': 'Node log level', 'status': 'info',
+                    'detail': (f'{level} ({source}).{jtxt} Debug is the most detailed level '
+                               f'and fills the journal fastest; on an SD card, --log-level=info in '
+                               f'DAEMON_OPTS of /etc/default/mysterium-node writes far less and '
+                               f'keeps every warning and error. It takes effect at the next node '
+                               f'start; the toolkit does not change it.')})
+                statuses.append('info')
+            else:
+                sub['checks'].append({'name': 'Node log level', 'status': 'ok',
+                                      'detail': f'{level} ({source}).{jtxt}'})
+    except Exception as _le:
+        logger.debug(f'node log level check failed: {_le}')
+
     sub['status'] = 'warning' if 'warning' in statuses else 'info' if 'info' in statuses else 'ok'
     return sub
+
+
+def _node_log_level():
+    """(level, where it comes from) of the node on this machine, or None (v1.4.89).
+
+    A --log-level on the node's command line wins over a log-level in its config
+    file; without either the node runs at its default, debug
+    (config/flags_node.go)."""
+    if NO_LOCAL_NODE:
+        return None
+    # The node's own process: the PID its /healthcheck reports (any binary name),
+    # else a process running `… service` from a binary called myst.
+    procs = []
+    try:
+        if _node_start_state.get('pid'):
+            procs.append(psutil.Process(int(_node_start_state['pid'])))
+    except (psutil.Error, ValueError, TypeError):
+        pass
+    if not procs:
+        procs = [p for p in psutil.process_iter(['name']) if p.info.get('name') == 'myst']
+    for proc in procs:
+        try:
+            cmd = proc.cmdline() or []
+            if 'service' not in cmd:
+                continue
+            for i, a in enumerate(cmd):
+                if a.startswith('--log-level='):
+                    return a.split('=', 1)[1].lower(), 'node command line'
+                if a == '--log-level' and i + 1 < len(cmd):
+                    return cmd[i + 1].lower(), 'node command line'
+            break
+        except (psutil.Error, OSError):
+            continue
+    for insp in _node_config_state.values():
+        v = (insp.get('values') or {}).get('log-level')
+        if v:
+            return str(v).lower(), 'node config file'
+    return 'debug', 'the node default'
+
+
+def _journal_disk_bytes():
+    """Bytes the systemd journal holds on disk, 0 when it cannot be read."""
+    total = 0
+    for base in ('/var/log/journal', '/run/log/journal'):
+        try:
+            for root, _dirs, files in os.walk(base):
+                for fn in files:
+                    try:
+                        total += os.stat(os.path.join(root, fn)).st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return total
 
 
 def _node_config_entry():
@@ -15335,7 +15582,7 @@ def server_error(error):
 # ============ STARTUP ============
 
 @app.route('/peer/data', methods=['GET'])
-@require_auth
+@require_auth_peer
 def peer_data():
     """Rich data endpoint for peer-to-peer fleet mode.
     Called by a remote toolkit to get full local data including:
@@ -15978,7 +16225,8 @@ if __name__ == '__main__':
 
     # v1.4.44: check the node's payment config and remove what the toolkit
     # itself wrote wrongly (see _node_config_run). Never restarts the node.
-    Thread(target=_node_config_hygiene_loop, daemon=True, name='node-config-hygiene').start()
+    if not NO_LOCAL_NODE:   # v1.4.89: it checks this machine's own node
+        Thread(target=_node_config_hygiene_loop, daemon=True, name='node-config-hygiene').start()
 
     # ── SPA catch-all: serve index.html for all non-API routes ──────────────
     # This makes React Router work correctly in production.

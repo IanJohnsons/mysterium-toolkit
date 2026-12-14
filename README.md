@@ -1,6 +1,6 @@
 # Mysterium Node Toolkit
 
-![Version](https://img.shields.io/badge/version-1.4.88-brightgreen) ![License](https://img.shields.io/badge/license-AGPL--3.0-blue) ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey) ![Python](https://img.shields.io/badge/python-3.8%2B-blue)
+![Version](https://img.shields.io/badge/version-1.4.89-brightgreen) ![License](https://img.shields.io/badge/license-AGPL--3.0-blue) ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey) ![Python](https://img.shields.io/badge/python-3.8%2B-blue)
 
 A monitoring and management dashboard for [Mysterium Network](https://mysterium.network) VPN node operators. It runs on your own machine: no account, no cloud backend, no telemetry. Your session history, earnings and consumer data live in local SQLite files. A handful of public APIs are contacted for prices, node quality and update checks — every one of them is listed under [Privacy](#privacy).
 
@@ -73,7 +73,9 @@ Login:     your toolkit API key
 
 Install the toolkit on each node machine, exactly as above. Then pick the machine you want as your control screen and open its dashboard: **⊕ Add Node** takes the other machine's toolkit address (port 5000) and its toolkit API key. The machine where you add nodes becomes the fleet master; its own node gets a card too (the fleet page offers to add it in one click).
 
-Fleet traffic carries API keys, so send it over a private network. [Tailscale](docs/REFERENCE.md#tailscale) is the simplest way.
+Fleet traffic carries API keys, so send it over a private network. [Tailscale](docs/REFERENCE.md#tailscale) is the simplest way. A machine whose toolkit logs in with a username and password instead of an API key is added with that login. The fleet data of a node is given only to a master that sends its key or login, on the local network too.
+
+**One node per public IP.** Mysterium accepts one node per public IP address; other nodes on the same address may show as offline and earn no rewards. The address that counts is the one the internet sees — your router's — not a Tailscale or LAN address, which differ per machine even behind one router. When two or more nodes in your fleet report the same public IP, the fleet page says so.
 
 ---
 
@@ -103,6 +105,12 @@ journalctl -u mysterium-toolkit-update -n 20
 Turn it off with the auto-update toggle in the dashboard header, or disable the
 timer with `sudo systemctl disable --now mysterium-toolkit-update.timer`.
 
+**The update button** in the dashboard starts the same update right away; on a
+fleet master it can do so for every node at once. It runs as the timer's own
+service, so its output is in the same journal. Only a new version number
+starts an update: a commit that keeps the number is picked up with the next
+release, or by running `./update.sh` by hand.
+
 **Autostart:** setup installs the `mysterium-toolkit` service, which starts after the node at every boot and restarts on a crash. `./start.sh` → Autostart switches it off and on.
 
 ```bash
@@ -118,7 +126,9 @@ journalctl -u mysterium-toolkit -f
 
 ![Node overview](docs/images/02-node.png)
 
-**Node status, earnings and quality** across the top. Unsettled is what the node holds and has not paid out yet; lifetime gross is everything ever earned, before the 20% Hermes fee. The quality score comes from Mysterium's own discovery service, not from the toolkit.
+**Node status, earnings and quality** across the top. Unsettled is what the node holds and has not paid out yet; lifetime gross is everything ever earned, before the 20% Hermes fee. The quality score comes from Mysterium's own discovery service, not from the toolkit. Mysterium counts 1.8 or higher as good for all services and 0.5 or higher as still good for business (B2B) traffic; a new node without enough data is set to 1.5. The dashboard colours the score green, amber and red at those two thresholds.
+
+**MystNodes rewards** have conditions the dashboard can show: at least 100 MYST in the wallet connected to your MystNodes account for holding points (the wallet card shows whether the payout wallet holds that much), and at least 14 hours online a day for uptime points (shown under Node Quality). Points for data shared have no minimum.
 
 ![Earnings history](docs/images/03-earnings.png)
 
@@ -132,7 +142,9 @@ Most subsystems can be fixed with one click and locked so the change survives a 
 
 **Payment errors** are counted separately. A node ends a session when the payment server answers with something its own code does not recognise; the dashboard shows how many sessions that cost in the last 24 hours, so a quiet earnings day can be told apart from a broken setup. This is read from the node's journal and happens inside the node, not in the toolkit. The node writes these lines at warning and error level, so the card works whatever log level the node runs at.
 
-**Node log level.** The node logs at **debug** unless it is started with `--log-level=info` (or warn). Debug fills the journal fast — over a million lines in three days on a busy node — which matters on an SD card. Info keeps it small and loses nothing the dashboard counts. Which one you run is your choice; the toolkit never changes the node's configuration.
+**Node log level.** The node logs at **debug** unless it is started with `--log-level=info` (or warn). Debug fills the journal fast — over a million lines in three days on a busy node — which matters on an SD card. Info keeps it small and loses nothing the dashboard counts. System Health → Node Payment Config shows the level the node runs at and how much the journal holds. Which one you run is your choice; the toolkit never changes the node's configuration.
+
+**Clients, sessions and tunnels.** A client is a consumer identity (0x…) with a live session: the identity that opened the session and pays for it. For a VPN user that is the user; for a business service — B2B VPN, scraping, data transfer — it is the business, and the people or systems behind it are not visible to the node or the toolkit. The node keeps one session per consumer per service, and gives each session of a tunnel service its own tunnel (myst0, myst1…). All traffic figures count from your node's side: ↑ Out is what the node sent to the consumer, ↓ In what it received.
 
 Also included: node control (restart, settle, payment config), an on-chain wallet view via Polygonscan, a data manager with retention settings, fail2ban integration, eleven themes, and a terminal CLI.
 
