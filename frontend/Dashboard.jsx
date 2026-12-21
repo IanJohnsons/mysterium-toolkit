@@ -1951,6 +1951,7 @@ const MysteriumDashboard = () => {
           _node_label:     raw.label || nodeId,
           _node_id:        nodeId,
           _node_toolkit_url: raw.toolkit_url || null,  // remote toolkit URL for fix requests
+          _shared_ip_with: raw.shared_ip_with || [],
         } : raw;
 
         setMetrics(prev => {
@@ -1987,6 +1988,7 @@ const MysteriumDashboard = () => {
           _node_label: data._node_label || '',
           _node_id: data._node_id || '',
           _node_toolkit_url: data._node_toolkit_url || null,
+          _shared_ip_with: data._shared_ip_with || [],
           };
         });
         setLastUpdate(new Date());
@@ -3245,6 +3247,7 @@ const MysteriumDashboard = () => {
                 {selfAddNote && <span className="w-full text-red-300">{selfAddNote}</span>}
               </div>
             )}
+            <FleetNotices fleet={metrics.fleet} />
             {fleetRemoveError && (
               <div className="mb-3 flex items-start justify-between gap-3 text-xs text-red-300 bg-red-950/40 border border-red-500/30 rounded px-3 py-2">
                 <span>✗ {fleetRemoveError}</span>
@@ -3333,7 +3336,13 @@ const MysteriumDashboard = () => {
                       </div>
                       {/* Today earnings + uptime + efficiency + quality */}
                       <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] mt-0.5">
-                        {n.earnings?.daily != null && (
+                        {/* v1.4.90: "Today: 0.0000" on a node whose total stands
+                            still while its sessions pay is not a fact but a gap. */}
+                        {n.earnings?.uncredited?.active ? (
+                          <span className="text-amber-300" title="Paid sessions that the node's earnings total does not show. Not included in any earnings figure.">
+                            Not credited: <span className="font-semibold">{Number(n.earnings.uncredited.total || 0).toFixed(4)}</span> MYST since {String(n.earnings.uncredited.since || '').slice(0, 10)}
+                          </span>
+                        ) : n.earnings?.daily != null && (
                           <span className="text-cyan-400/80">
                             Today: <span className="font-semibold">{Number(Number(n.earnings?.daily||0)).toFixed(4)}</span> MYST
                           </span>
@@ -3347,7 +3356,7 @@ const MysteriumDashboard = () => {
                           const upPct = (n.node_quality?.uptime_24h_local ?? n.node_quality?.uptime_24h_net) ?? 0;
                           const cls = upPct >= 90 ? 'text-emerald-400/70' : upPct >= 70 ? 'text-amber-400/70' : 'text-red-400/70';
                           const up = upPct / 100;
-                          const showProj = n.earnings?.daily != null && up > 0 && up < 1.0;
+                          const showProj = n.earnings?.daily != null && up > 0 && up < 1.0 && !n.earnings?.uncredited?.active;
                           const eff = showProj ? (Number(n.earnings.daily) / up) : 0;
                           return (
                             <span className={cls}>
@@ -3592,13 +3601,6 @@ const MysteriumDashboard = () => {
                 )}
               </div>
 
-              {/* v1.4.89: nodes that report the same public IP (not the Tailscale or LAN address). */}
-              {(metrics.fleet.shared_ip_groups || []).map((g) => (
-                <div key={g.ip} className="mb-2.5 text-xs px-3 py-2 rounded border border-amber-500/40 bg-amber-500/10 text-amber-200">
-                  <span className="font-semibold">{g.nodes.join(', ')}</span> share one public IP ({g.ip}). Mysterium accepts one node per public IP; the others may show as offline and earn no rewards. The address that counts is the one the internet sees — Tailscale or LAN addresses do not change it.
-                </div>
-              ))}
-
               {/* Node cards — click to view that node's full dashboard */}
               <div className="flex gap-2 flex-wrap">
                 {metrics.fleet.nodes?.map((n) => {
@@ -3706,6 +3708,11 @@ const MysteriumDashboard = () => {
             </div>
           )}
 
+          {(metrics._shared_ip_with || []).length > 0 && (
+            <div className="mb-4 text-xs px-3 py-2 rounded border border-amber-500/40 bg-amber-500/10 text-amber-200">
+              This node shares its public IP with <span className="font-semibold">{metrics._shared_ip_with.join(', ')}</span>. Mysterium accepts one node per public IP; the others may show as offline and earn no rewards.
+            </div>
+          )}
           {!selectedNodeId && <FleetRestoreBanner restore={metrics.fleet_restore} backendUrl={backendUrlRef.current} authHeaders={authHeaderRef.current} />}
           <NodeConfigRestartBanner systemHealth={metrics.systemHealth} backendUrl={getNodeAwareUrl()} authHeaders={authHeaderRef.current} />
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
@@ -5739,7 +5746,12 @@ const MysteriumDashboard = () => {
 
                 <div>
                   <h4 className="text-emerald-400 font-semibold mb-1">Earnings History Chart</h4>
-                  <p className="text-slate-400">Bar chart built from snapshots recorded every 10 minutes. <strong className="text-slate-300">Daily</strong> = last 30 daily bars. <strong className="text-slate-300">Weekly/Monthly/All</strong> = aggregated from all stored snapshots. Today highlighted in cyan. Corrupt snapshots (from rate-limited sessions) are auto-detected and removed. Use the <strong className="text-slate-300">⚙ Data</strong> button to selectively delete corrupted periods (first week, first month, etc.) — requires two-click confirmation.</p>
+                  <p className="text-slate-400">Bar chart built from snapshots recorded every 10 minutes. <strong className="text-slate-300">Daily</strong> = last 30 daily bars. <strong className="text-slate-300">Weekly/Monthly/All</strong> = aggregated from all stored snapshots. Today highlighted in cyan. <strong className="text-slate-300">Hatched amber</strong> = a day on which paid sessions ran while the node's earnings total did not rise; the height is what those sessions recorded. Corrupt snapshots (from rate-limited sessions) are auto-detected and removed. Use the <strong className="text-slate-300">⚙ Data</strong> button to selectively delete corrupted periods (first week, first month, etc.) — requires two-click confirmation.</p>
+                </div>
+
+                <div>
+                  <h4 className="text-emerald-400 font-semibold mb-1">Not Credited</h4>
+                  <p className="text-slate-400">Every earnings figure is the rise of the node's own lifetime total. That total can stand still while paid sessions go on: the node refuses a payment promise lower than the one it already holds, and does not report it. When the total has not risen for 24 hours while sessions recorded at least 0.01 MYST, the earnings card, the fleet overview and the terminal dashboard show <strong className="text-amber-300">NOT CREDITED</strong> with the amount from the session records and the date the total stopped. The amount is never added to your earnings. Whether it is still paid out is decided by the payment server (Hermes), not by the node or the toolkit.</p>
                 </div>
 
                 <div>
@@ -6357,6 +6369,9 @@ const EarningsHistoryCard = ({ backendUrl, authHeaders }) => {
   );
 
   const allDaily = data.daily || [];
+  // The node's own date (v1.4.90). The browser's UTC date is still yesterday in the
+  // first hours after midnight east of Greenwich.
+  const today = data.today || new Date().toISOString().slice(0, 10);
   const totalCalendarDays = data.days || allDaily.length;
 
   // Auto-aggregation thresholds for the All tab
@@ -6367,6 +6382,15 @@ const EarningsHistoryCard = ({ backendUrl, authHeaders }) => {
                            : totalCalendarDays < 180 ? 'week'
                            : 'month';
 
+  const _round4 = (v) => Math.round(v * 10000) / 10000;
+  const _addDay = (map, key, d) => {
+    const bar = map[key] || (map[key] = { earned: 0, uncredited: 0 });
+    bar.earned += d.earned;
+    bar.uncredited += d.uncredited || 0;
+  };
+  const _asBars = (map) => Object.entries(map).map(([date, b]) => ({
+    date, earned: _round4(b.earned), uncredited: _round4(b.uncredited) }));
+
   const _aggregateWeekly = (days) => {
     const wkMap = {};
     days.forEach(d => {
@@ -6374,26 +6398,26 @@ const EarningsHistoryCard = ({ backendUrl, authHeaders }) => {
       const jan1 = new Date(dt.getFullYear(), 0, 1);
       const wkNum = Math.ceil(((dt - jan1) / 86400000 + jan1.getDay() + 1) / 7);
       const wk = `${dt.getFullYear()}-W${String(wkNum).padStart(2, '0')}`;
-      wkMap[wk] = (wkMap[wk] || 0) + d.earned;
+      _addDay(wkMap, wk, d);
     });
-    return Object.entries(wkMap).map(([date, earned]) => ({ date, earned: Math.round(earned * 10000) / 10000 }));
+    return _asBars(wkMap);
   };
 
   const _aggregateMonthly = (days) => {
     const mMap = {};
     days.forEach(d => {
       const mo = d.date.slice(0, 7);
-      mMap[mo] = (mMap[mo] || 0) + d.earned;
+      _addDay(mMap, mo, d);
     });
-    return Object.entries(mMap).map(([date, earned]) => ({ date, earned: Math.round(earned * 10000) / 10000 }));
+    return _asBars(mMap);
   };
 
   // Build view-specific chart data
   let chartDays;
   if (view === 'daily') {
     // Last 30 calendar days — based on actual date, not array slice
-    const cutoff = new Date();
-    cutoff.setDate(cutoff.getDate() - 29);
+    const cutoff = new Date(today + 'T12:00:00Z');
+    cutoff.setUTCDate(cutoff.getUTCDate() - 29);
     const cutoffStr = cutoff.toISOString().slice(0, 10);
     chartDays = allDaily.filter(d => d.date >= cutoffStr);
   } else if (view === 'weekly') {
@@ -6431,9 +6455,12 @@ const EarningsHistoryCard = ({ backendUrl, authHeaders }) => {
                     : view === 'all'   ? `${data.days} calendar days · ${allGranularityLabel}`
                     : `${data.days} calendar days`;
 
+  // v1.4.90: a bar is what reached the node's total plus, hatched on top, what its
+  // sessions recorded on days the total stood still. The sums below keep them apart.
   const maxEarned = Math.max(...chartDays.map(d => d.earned), 0.0001);
+  const maxBar = Math.max(...chartDays.map(d => d.earned + (d.uncredited || 0)), 0.0001);
   const totalShown = chartDays.reduce((s, d) => s + d.earned, 0);
-  const today = new Date().toISOString().slice(0, 10);
+  const totalMissed = chartDays.reduce((s, d) => s + (d.uncredited || 0), 0);
 
   // Fix 5: always use days-with-data as divisor (non-gap days), all views
   const daysWithData = chartDays.filter(d => !d.gap && d.earned > 0).length;
@@ -6481,11 +6508,21 @@ const EarningsHistoryCard = ({ backendUrl, authHeaders }) => {
       <div className="relative h-28 w-full">
         <div className="flex items-end gap-px h-full w-full">
           {chartDays.map((d, i) => {
-            const hPct = maxEarned > 0 ? Math.max(2, (d.earned / maxEarned) * 100) : 2;
+            const missedMyst = d.uncredited || 0;
+            const hPct = Math.max(missedMyst > 0 && d.earned === 0 ? 0 : 2, (d.earned / maxBar) * 100);
             const isToday = d.date === today;
             const isEmpty = d.earned === 0;
             return (
               <div key={i} className="flex-1 flex flex-col justify-end h-full min-w-[2px] group relative">
+                {missedMyst > 0 && (
+                  <div
+                    className="w-full rounded-t-sm border border-amber-400/70"
+                    style={{
+                      height: `${Math.max(3, (missedMyst / maxBar) * 100)}%`,
+                      backgroundImage: 'repeating-linear-gradient(45deg, rgba(251,191,36,0.55) 0 2px, rgba(251,191,36,0.10) 2px 6px)',
+                    }}
+                  />
+                )}
                 <div
                   className={`w-full rounded-t-sm ${isToday ? 'bg-cyan-400' : isEmpty ? 'bg-slate-700/30' : 'bg-emerald-500/70 group-hover:bg-emerald-400'}`}
                   style={{ height: `${hPct}%` }}
@@ -6494,6 +6531,9 @@ const EarningsHistoryCard = ({ backendUrl, authHeaders }) => {
                 <div className="absolute bottom-full mb-1 left-1/2 -translate-x-1/2 hidden group-hover:flex flex-col items-center bg-slate-900 border border-slate-700 rounded px-2 py-1 text-[10px] text-slate-200 whitespace-nowrap z-20 pointer-events-none shadow-lg">
                   <span className="text-slate-400">{d.date}{isToday ? ' (today)' : ''}</span>
                   <span className="text-emerald-300 font-semibold">{(d.earned||0).toFixed(4)} MYST{isToday ? ' so far' : ''}</span>
+                  {missedMyst > 0 && (
+                    <span className="text-amber-300">+ {missedMyst.toFixed(4)} in sessions, not credited</span>
+                  )}
                 </div>
               </div>
             );
@@ -6507,6 +6547,14 @@ const EarningsHistoryCard = ({ backendUrl, authHeaders }) => {
           <span>{chartDays[0]?.date}</span>
           {chartDays.length > 6 && <span>{chartDays[Math.floor(chartDays.length / 2)]?.date}</span>}
           <span>{chartDays[chartDays.length - 1]?.date}</span>
+        </div>
+      )}
+
+      {totalMissed > 0 && (
+        <div className="flex items-start gap-2 text-[11px] text-amber-300 mt-2">
+          <span className="inline-block w-3 h-3 mt-0.5 shrink-0 rounded-sm border border-amber-400/70"
+            style={{ backgroundImage: 'repeating-linear-gradient(45deg, rgba(251,191,36,0.55) 0 2px, rgba(251,191,36,0.10) 2px 6px)' }} />
+          <span>{totalMissed.toFixed(4)} MYST in paid sessions while the node's earnings total did not rise. Not included in the totals below.</span>
         </div>
       )}
 
@@ -7562,6 +7610,31 @@ const NodeQualityCard = ({ nodeQuality: q, nodeStatus, backendUrl, authHeaders, 
 // leaves behind. The backend only sends fleet_restore in that state, so the
 // banner needs no logic of its own. Always talks to this toolkit's own backend,
 // never through the fleet proxy: the copy belongs to this machine.
+// v1.4.90: what the fleet overview has to say about its nodes as a group. It sits
+// above the node cards. In v1.4.89 the shared-IP notice was in the bar of the
+// single-node page, which hides fleet data, so nobody saw it for longer than the
+// half second a node page takes to load.
+const FleetNotices = ({ fleet }) => {
+  const groups = fleet?.shared_ip_groups || [];
+  const stalled = (fleet?.nodes || []).filter(x => x.earnings?.uncredited?.active);
+  if (!groups.length && !stalled.length) return null;
+  const box = 'mb-3 text-xs px-3 py-2 rounded border border-amber-500/40 bg-amber-500/10 text-amber-200';
+  return (
+    <>
+      {stalled.map(x => (
+        <div key={'uncredited-' + x.id} className={box}>
+          <span className="font-semibold">{x.label || x.id}</span>: paid sessions are not reaching its earnings total. The node recorded {Number(x.earnings.uncredited.total || 0).toFixed(4)} MYST in {x.earnings.uncredited.sessions || 0} sessions since {String(x.earnings.uncredited.since || '').slice(0, 10)}, and the total has not risen since. Open the node for the days concerned.
+        </div>
+      ))}
+      {groups.map(g => (
+        <div key={g.ip} className={box}>
+          <span className="font-semibold">{g.nodes.join(', ')}</span> share one public IP ({g.ip}). Mysterium accepts one node per public IP; the others may show as offline and earn no rewards. The address that counts is the one the internet sees — Tailscale or LAN addresses do not change it.
+        </div>
+      ))}
+    </>
+  );
+};
+
 const FleetRestoreBanner = ({ restore, backendUrl, authHeaders }) => {
   const [status, setStatus] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -8350,6 +8423,15 @@ const EarningsCard = ({ earnings, backendUrl, authHeaders }) => {
   const shortWallet = walletAddr ? `${walletAddr.slice(0, 6)}...${walletAddr.slice(-4)}` : '';
   const earningsSource = earnings?.earnings_source || 'building';
   const isTracked = earningsSource === 'delta';
+  // v1.4.90: paid sessions the node's total does not show. Null on a node whose
+  // toolkit is older; then nothing changes here.
+  const missed = earnings?.uncredited || null;
+  const notCredited = isTracked && !!missed?.active;
+  const missedLine = (v) => Number(v) > 0 && (
+    <div className="text-[10px] text-amber-300 mt-0.5" title="Recorded in paid sessions, not in the node's earnings total. Not included in the figure above.">
+      + {Number(v).toFixed(4)} not credited
+    </div>
+  );
   const isRateLimited = earningsSource === 'rate_limited';
   const displayUnsettled = safeEarnings.unsettled;
   // Only fall back to the inflated cumulative session_total when the identity API was
@@ -8505,6 +8587,7 @@ const EarningsCard = ({ earnings, backendUrl, authHeaders }) => {
           {mystPrice?.eur != null && isTracked && safeEarnings.daily != null && (
             <div className="text-[10px] text-slate-600 mt-0.5">≈ €{(safeEarnings.daily * mystPrice.eur).toFixed(3)}</div>
           )}
+          {isTracked && missedLine(missed?.daily)}
         </div>
         <div>
           <div className="text-slate-400">Weekly</div>
@@ -8512,6 +8595,7 @@ const EarningsCard = ({ earnings, backendUrl, authHeaders }) => {
           {mystPrice?.eur != null && isTracked && safeEarnings.weekly != null && (
             <div className="text-[10px] text-slate-600 mt-0.5">≈ €{(safeEarnings.weekly * mystPrice.eur).toFixed(3)}</div>
           )}
+          {isTracked && missedLine(missed?.weekly)}
         </div>
         <div>
           <div className="text-slate-400">Monthly</div>
@@ -8519,17 +8603,22 @@ const EarningsCard = ({ earnings, backendUrl, authHeaders }) => {
           {mystPrice?.eur != null && isTracked && safeEarnings.monthly != null && (
             <div className="text-[10px] text-slate-600 mt-0.5">≈ €{(safeEarnings.monthly * mystPrice.eur).toFixed(3)}</div>
           )}
+          {isTracked && missedLine(missed?.monthly)}
         </div>
       </div>
       <div className="flex items-center gap-2 text-xs text-slate-500 mb-2">
-        <span className={`px-1.5 py-0.5 rounded font-semibold uppercase tracking-wider ${
-          isTracked
+        <span className={`px-1.5 py-0.5 rounded font-semibold uppercase tracking-wider whitespace-nowrap ${
+          notCredited
+            ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+            : isTracked
             ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
             : isRateLimited
               ? 'bg-red-500/20 text-red-400 border border-red-500/30'
               : 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
-        }`}>{isTracked ? 'TRACKED' : isRateLimited ? 'RATE LIMITED' : 'BUILDING HISTORY'}</span>
-        <span>{isTracked
+        }`}>{notCredited ? 'NOT CREDITED' : isTracked ? 'TRACKED' : isRateLimited ? 'RATE LIMITED' : 'BUILDING HISTORY'}</span>
+        <span className={notCredited ? 'text-slate-300' : ''}>{notCredited
+          ? `The node recorded ${Number(missed.total || 0).toFixed(4)} MYST in ${missed.sessions || 0} paid sessions since ${String(missed.since || '').slice(0, 10)} (last one ${String(missed.last_paid_at || '').slice(0, 10)}), but its earnings total has not risen since. Whether they are still paid out is decided by the payment server (Hermes), not by the toolkit.`
+          : isTracked
           ? 'Daily/weekly/monthly from balance history'
           : isRateLimited
             ? 'Identity API blocked — history paused, no bad data recorded'

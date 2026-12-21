@@ -1,13 +1,13 @@
 # Mysterium Node Toolkit
 
-![Version](https://img.shields.io/badge/version-1.4.89-brightgreen) ![License](https://img.shields.io/badge/license-AGPL--3.0-blue) ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey) ![Python](https://img.shields.io/badge/python-3.8%2B-blue)
+![Version](https://img.shields.io/badge/version-1.4.90-brightgreen) ![License](https://img.shields.io/badge/license-AGPL--3.0-blue) ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey) ![Python](https://img.shields.io/badge/python-3.8%2B-blue)
 
 A monitoring and management dashboard for [Mysterium Network](https://mysterium.network) VPN node operators. It runs on your own machine: no account, no cloud backend, no telemetry. Your session history, earnings and consumer data live in local SQLite files. A handful of public APIs are contacted for prices, node quality and update checks — every one of them is listed under [Privacy](#privacy).
 
 ![Fleet overview](docs/images/01-fleet.png)
 
 **Author:** Ian Johnsons — [github.com/IanJohnsons](https://github.com/IanJohnsons)
-**License:** AGPL-3.0 — free to use and modify, modifications must be open source, not for commercial use without permission
+**License:** AGPL-3.0 — free to use and modify, modifications must be open source
 
 ---
 
@@ -32,9 +32,9 @@ One rule: **install the toolkit on every machine that runs a node, and add the o
 - `sudo` access
 - Disk space grows with your history — the install itself is small, the databases are what accumulate
 
-On a Raspberry Pi the installer reads `/proc/device-tree/model`, recognises the board and turns on **Pi mode**: the log level drops to WARNING to spare the SD card, and the web server runs a smaller thread pool. You can change it later under Settings.
+On a Raspberry Pi the installer reads `/proc/device-tree/model`, recognises the board and turns on **Pi mode**: the log level drops to WARNING to spare the SD card, and the web server runs a smaller thread pool. You can change it later in the dashboard, on the Pi Mode card.
 
-Where no Node.js 18 exists (Pi Zero and Pi 1, armv6), setup installs everything except the web dashboard. The toolkit still collects all data, has the terminal dashboard (`./start.sh`), and shows up in full on a fleet master.
+Where no Node.js 18 exists (Pi Zero and Pi 1, armv6), setup installs everything except the web dashboard. The toolkit still collects all data, has the terminal dashboard (`python3 cli/dashboard.py`), and shows up in full on a fleet master.
 
 ---
 
@@ -48,7 +48,7 @@ sudo ./setup.sh
 
 ![Setup asks only when there is no node](docs/images/setup-step0.png)
 
-Setup checks the node first, then installs what is missing and asks two things: how you log in to the dashboard, and whether to use HTTPS (it suggests the answer). Everything else is done for you — firewall rules, the service that starts the toolkit at boot, the hourly auto-update, and the permissions the dashboard needs. It ends with the toolkit running and the addresses to open.
+Setup checks the node first, then installs what is missing and asks what it cannot decide for you: the node's NodeUI password, how you log in to the dashboard, whether to use HTTPS (it suggests the answer), and whether you want the optional extras — the recommended system settings, fail2ban, Tailscale. Everything else is done for you — firewall rules, the service that starts the toolkit at boot, the hourly auto-update, and the permissions the dashboard needs. It ends with the toolkit running and the addresses to open.
 
 > Clone to a fixed directory name, without a version number in it. The service points at this path — rename the directory and run `sudo ./setup.sh` again.
 
@@ -106,9 +106,10 @@ Turn it off with the auto-update toggle in the dashboard header, or disable the
 timer with `sudo systemctl disable --now mysterium-toolkit-update.timer`.
 
 **The update button** in the dashboard starts the same update right away; on a
-fleet master it can do so for every node at once. It runs as the timer's own
-service, so its output is in the same journal. Only a new version number
-starts an update: a commit that keeps the number is picked up with the next
+fleet master it can do so for every node at once. On an install
+that runs as a user it starts the timer's own service, so its output is in the
+same journal; on an install that runs as root it is in `logs/update.log`.
+Only a new version number starts an update: a commit that keeps the number is picked up with the next
 release, or by running `./update.sh` by hand.
 
 **Autostart:** setup installs the `mysterium-toolkit` service, which starts after the node at every boot and restarts on a crash. `./start.sh` → Autostart switches it off and on.
@@ -132,13 +133,13 @@ journalctl -u mysterium-toolkit -f
 
 ![Earnings history](docs/images/03-earnings.png)
 
-**Earnings history** by day, week, month, or the full record. Built from ten-minute snapshots, so it survives node restarts and keeps going where the node API forgets. Traffic, session archive and per-service analytics sit below it.
+**Earnings history** by day, week, month, or the full record. Built from ten-minute snapshots, so it survives node restarts and keeps going where the node API forgets. A hatched bar marks a day on which the node carried paid sessions while its earnings total did not rise; see [Not credited](#reading-the-numbers). Traffic, session archive and per-service analytics sit below it.
 
 ![System health](docs/images/04-health.png)
 
-**System health** checks fifteen subsystems that affect how much a node earns: connection tracking, CPU load balancing across cores, kernel network tuning, NIC settings, firewall backend, port reachability, and more. Targets scale with load rather than being fixed — a quiet node is not told to reserve memory it will never use.
+**System health** checks eighteen subsystems that affect how much a node earns: connection tracking, CPU load balancing across cores, kernel network tuning, NIC settings, firewall backend, port reachability, and more. Targets scale with load rather than being fixed — a quiet node is not told to reserve memory it will never use.
 
-Most subsystems can be fixed with one click and locked so the change survives a reboot, and **Fix All** only touches the ones reporting a problem. Six report only: the firewall backend, swap, the CPU governor, the auto-RPS watcher, router port mapping and the NAT chain. Those change the machine rather than the node — the iptables backend is shared with ufw, Docker and fail2ban, a swapfile wears down an SD card, and the governor clocks every workload on the host. The adaptive governor that follows the session count is opt-in too: set `manage_cpu_governor` to true in `config/setup.json` if you want the toolkit to manage it. For these the toolkit reports what it sees and gives the command, and you decide whether to run it. Their findings are shown as information rather than warnings: a card you cannot act on is not a fault.
+Most subsystems can be fixed with one click and locked so the change survives a reboot, and **Fix All** only touches the ones reporting a problem. Nine report only: the firewall backend, swap, the CPU governor, the auto-RPS watcher, router port mapping, the NAT chain, dashboard exposure, the toolkit itself and the node payment config. Most of those change the machine rather than the node — the iptables backend is shared with ufw, Docker and fail2ban, a swapfile wears down an SD card, and the governor clocks every workload on the host. The adaptive governor that follows the session count is opt-in too: set `manage_cpu_governor` to true in `config/setup.json` if you want the toolkit to manage it. For these the toolkit reports what it sees and gives the command, and you decide whether to run it. Their findings are shown as information rather than warnings: a card you cannot act on is not a fault.
 
 **Payment errors** are counted separately. A node ends a session when the payment server answers with something its own code does not recognise; the dashboard shows how many sessions that cost in the last 24 hours, so a quiet earnings day can be told apart from a broken setup. This is read from the node's journal and happens inside the node, not in the toolkit. The node writes these lines at warning and error level, so the card works whatever log level the node runs at.
 
@@ -156,6 +157,8 @@ A few things on screen are abbreviated. The same explanations are in the dashboa
 
 **`Up: 90.3% → 5.0774/day at 100%`** — the node was reachable for 90.3% of the last 24 hours. The figure after the arrow is today's earnings divided by that uptime: what the day would have produced had the node been reachable throughout. It is not extra income, it is the cost of the downtime. At 100% uptime it would only repeat today's number, so it is left out.
 
+**`NOT CREDITED`** — Today, daily, weekly and monthly are the rise of the node's own earnings total. That total can stand still while paid sessions go on: the node refuses a payment promise lower than the one it already holds, and says nothing about it. When the total has not risen for 24 hours while sessions recorded at least 0.01 MYST, the dashboard, the fleet overview and the terminal dashboard say so, with the amount from the session records and the date it stopped. That amount is never added to your earnings: whether it is still paid out is decided by the payment server, not by the node or the toolkit.
+
 **NAT types** describe how your router exposes the node, and they matter for earnings:
 
 | Shown | Meaning |
@@ -172,13 +175,13 @@ UPnP or a manual port forward usually improves a restricted or symmetric result.
 
 **Earnings per GiB** — Mysterium pays you twice for the same session: a rate per GiB of data and a rate per hour of uptime. Every service type pays the same hourly rate; the data rate differs between them by up to a factor of eighteen. Dividing total earnings by bytes hands the hourly pay to the data, which on a long-running service carrying little traffic is most of the figure. The efficiency card therefore shows the data rate with the hourly component removed, `+X% time` for the share that came from uptime, and your node's own list price in brackets. Rates come from the node's live pricing, so applying them to older sessions is an approximation — prices track the exchange rate.
 
-**Lifetime totals and the service split** are read from a daily rollup, not from the session list. Sessions are pruned after 90 days by default; the rollup is never pruned, which is what keeps a day's earnings after its sessions are gone. If the two ever disagree, the rollup is the one that survived.
+**Lifetime totals and the service split** are read from a daily rollup, not from the session list. Nothing is deleted unless you save a retention window in Data Management. If you do, old sessions go and the rollup stays: it is never pruned, which is what keeps a day's earnings after its sessions are gone. If the two ever disagree, the rollup is the one that survived.
 
 **Payment config** (⚙ in Node Status) offers one setting: the auto-settle threshold, the unsettled amount at which the node pays out. Supported: above 0 and below 20 MYST; the node default is 5. Hermes takes a fixed 20% at settlement, so a threshold of 12.5 arrives as about 10 MYST. The other two payment limits, Max Unsettled (20 MYST) and Max Settle Fee (0.05), are kept at the node's defaults by the toolkit itself: if your node holds either at another value, the toolkit removes it from the node config and shows that under System Health. Like every node config change, it takes effect at the next node start; until then a notice at the top of that node's dashboard says so, with a restart button, and it disappears by itself once the node has started again.
 
 Toolkit versions before 1.4.44 wrote `payments.provider.invoice-frequency` as a bare number such as `60`. The node reads that as 60 nanoseconds, not seconds: it invoiced every consumer far too often at the start of a session and never ended a session for a consumer who stopped paying. From 1.4.44 the toolkit removes that value from the node's own config, together with six keys the node never reads, and shows it under System Health → Node Payment Config. It does not restart the node. The removal takes effect at the next node start, whenever you choose.
 
-**Peer mode (full data)** on a fleet card means that node runs the toolkit, so history and system metrics come across. **TequilAPI mode (live only)** means only the node API is reachable, with no history available.
+**Toolkit node — full history** on a fleet card means that node runs the toolkit, so history and system metrics come across.
 
 ---
 
@@ -222,6 +225,7 @@ The toolkit sends no telemetry and reports nothing back to its author. There is 
 | `api.etherscan.io` | Your beneficiary address and your own API key | On-chain balance and settlements |
 | `api.coinpaprika.com` | Nothing but your IP address | MYST price in USD |
 | `api.frankfurter.dev` | Nothing but your IP address | USD to EUR conversion |
+| `api.ipify.org` | Nothing but your IP address | This machine's public address for the TLS certificate — once, when you turn HTTPS on |
 | `raw.githubusercontent.com` | Nothing but your IP address | Toolkit update check |
 | `api.github.com` | Nothing but your IP address | Node release check |
 
@@ -284,7 +288,7 @@ Version history is in [CHANGELOG.md](CHANGELOG.md).
 | [Mysterium Discovery](https://discovery.mysterium.network) | Node quality, latency, bandwidth | No |
 | [Etherscan / Polygonscan](https://etherscan.io) | On-chain balance and settlements | Yes, your own |
 | [CoinPaprika](https://coinpaprika.com) | MYST price in USD | No |
-| [Frankfurter](https://www.frankfurter.app) | USD to EUR, ECB rates | No |
+| [Frankfurter](https://frankfurter.dev) | USD to EUR, ECB rates | No |
 | [GitHub API](https://docs.github.com/rest) | Node and toolkit update checks | No |
 
 The Mysterium node itself is a separate project by [Mysterium Network](https://github.com/mysteriumnetwork/node) and is not distributed with this toolkit.
@@ -302,4 +306,4 @@ If the toolkit saves you time or helps you earn more MYST:
 
 ## License
 
-[AGPL-3.0](LICENSE) — free to use and modify. Modifications must be open source. Not for commercial use without permission.
+[AGPL-3.0](LICENSE) — free to use and modify. Modifications must be open source.

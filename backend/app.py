@@ -4643,6 +4643,157 @@ class EarningsDeltaTracker:
         return result
 
 
+class UncreditedEarnings:
+    """Paid sessions that never reached the node's earnings total (v1.4.90).
+
+    Every earnings figure is the rise of the node's lifetime total. That total is
+    the last Hermes promise the node stored, and it can stand still while paid
+    sessions go on: the node refuses a promise lower than the one it holds and says
+    nothing about it. The dashboard then showed 0.0000, labelled TRACKED, for days
+    on which the node had moved tens of GB in paid sessions.
+
+    This looks for periods of a day or longer in which the total did not rise, and
+    for what the sessions started in them recorded. What it finds is reported next
+    to the earnings and never added to them: it is not known whether those amounts
+    will be paid out.
+    """
+    MIN_MYST = 0.01               # less than this in a period proves nothing
+    FLAT_MYST = 0.0001            # the node's total is stored with four decimals
+    PERIOD_SECS = 24 * 3600       # how long the total must stand still
+    # A session needs a few minutes to its first payment, and the total is read
+    # every ten: one that started just before the total rose was simply on its way.
+    GRACE_SECS = 30 * 60
+    SNAPSHOT_MAX_AGE_SECS = 3 * 3600
+    # A corrupted session row holds this instead of an amount.
+    _INT64_MAX = 9223372036854775807
+    # The identity the node answered with. local_provider_id() is still empty during
+    # the first collection after a start on a new install.
+    identity = ''
+
+    @staticmethod
+    def _dt(value):
+        t = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+        return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+    @staticmethod
+    def _day(t):
+        return t.astimezone(TOOLKIT_TZ).strftime('%Y-%m-%d')
+
+    @classmethod
+    def paid_sessions(cls):
+        """[(started_at datetime, MYST)] of this node's stored paid sessions,
+        without the network's own monitoring sessions."""
+        with SessionDB._lock:
+            conn = SessionDB._conn()
+            try:
+                rows = conn.execute(
+                    "SELECT started_at, tokens FROM sessions "
+                    "WHERE service_type NOT IN ('monitoring', 'noop') "
+                    "AND CAST(tokens AS REAL) > 0 AND provider_id IN (?, '')",
+                    (local_provider_id() or cls.identity,)).fetchall()
+            finally:
+                conn.close()
+        out = []
+        for r in rows:
+            try:
+                tok = int(r['tokens'])
+                if tok < cls._INT64_MAX:
+                    out.append((cls._dt(r['started_at']), tok / 1e18))
+            except (TypeError, ValueError):
+                continue
+        return out
+
+    @classmethod
+    def flat_periods(cls, snapshots):
+        """[(start, end)] in which the total did not rise for PERIOD_SECS or more,
+        from snapshots oldest first. Skips the readings the chart skips: a total
+        never falls, nor jumps by 50 MYST."""
+        out = []
+        start = end = base = seen = None
+
+        def _close():
+            if start is not None and (end - start).total_seconds() >= cls.PERIOD_SECS:
+                out.append((start, end))
+        for s in snapshots or []:
+            try:
+                t, life = cls._dt(s['time']), float(s.get('lifetime') or 0)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if seen is not None and not (seen - 0.001) <= life <= (seen + 50):
+                continue
+            seen = life
+            if base is not None and life - base <= cls.FLAT_MYST:
+                end = t
+                continue
+            _close()
+            start = end = t
+            base = life
+        _close()
+        return out
+
+    @classmethod
+    def missed(cls, snapshots, sessions, now=None):
+        """The flat periods in which sessions were paid, oldest first:
+        {'start', 'end', 'open', 'paid': [(started_at, MYST)]}. 'open' means the
+        total still stands still. A node nobody pays is just quiet."""
+        now = now or datetime.now(timezone.utc)
+        times = [s.get('time') for s in (snapshots or [])[-1:]]
+        last = cls._dt(times[0]) if times and times[0] else None
+        fresh = last is not None and (now - last).total_seconds() <= cls.SNAPSHOT_MAX_AGE_SECS
+        out = []
+        for start, end in cls.flat_periods(snapshots):
+            limit = end - timedelta(seconds=cls.GRACE_SECS)
+            paid = [(t, m) for t, m in sessions if start <= t <= limit]
+            if sum(m for _, m in paid) >= cls.MIN_MYST:
+                out.append({'start': start, 'end': end, 'paid': paid,
+                            'open': fresh and end == last})
+        return out
+
+    @classmethod
+    def mark_days(cls, days, periods):
+        """Set 'uncredited' (MYST) on each {'date': …} from the sessions of `periods`,
+        on the day a session started."""
+        by_day = {}
+        for p in periods:
+            for t, m in p['paid']:
+                d = cls._day(t)
+                by_day[d] = by_day.get(d, 0.0) + m
+        for d in days:
+            d['uncredited'] = round(by_day.get(d['date'], 0.0), 4)
+        return days
+
+    @classmethod
+    def status(cls, snapshots, now=None):
+        """What the earnings card, the fleet cards and the CLI show.
+
+        active        the total stands still now, for a day or more, with paid sessions
+        since         when it last rose (only while active)
+        total         MYST in sessions started since then
+        last_paid_at  the last of those that carried a payment
+        daily, weekly, monthly   the part of each period the earnings figures lack
+        None when it could not be determined."""
+        now = now or datetime.now(timezone.utc)
+        try:
+            periods = cls.missed(snapshots, cls.paid_sessions(), now)
+            cur = periods[-1] if periods and periods[-1]['open'] else None
+
+            def _last(days):
+                cut = now - timedelta(days=days)
+                return round(sum(m for p in periods for t, m in p['paid'] if t >= cut), 4)
+            return {
+                'active': cur is not None,
+                'since': cur['start'].isoformat() if cur else None,
+                'total': round(sum(m for _, m in cur['paid']), 4) if cur else 0.0,
+                'sessions': len(cur['paid']) if cur else 0,
+                'last_paid_at': max((t for t, m in cur['paid'] if m >= cls.FLAT_MYST),
+                                    default=cur['start']).isoformat() if cur else None,
+                'daily': _last(1), 'weekly': _last(7), 'monthly': _last(30),
+            }
+        except Exception as e:
+            logger.warning(f'UncreditedEarnings: status failed: {e}')
+            return None
+
+
 def _refresh_health_uptime(health):
     """Return health with every check that carries 'started_at' given a current
     "XhYm" detail (v1.4.61). Builds new dicts for what it changes, so the cached
@@ -5079,6 +5230,7 @@ class MetricsCollector:
             monthly = None
             earnings_source = 'building'
 
+        UncreditedEarnings.identity = identity_data.get('wallet_address') or UncreditedEarnings.identity
         return {
             'balance': identity_data['balance'],
             'unsettled': identity_data['unsettled'],
@@ -5096,6 +5248,10 @@ class MetricsCollector:
             # unavailable" whenever unsettled and session tokens were 0 — which is
             # simply a new node.
             'identity_reachable': bool(identity_ok),
+            # v1.4.90: paid sessions the node's total does not show. Separate from
+            # every figure above, never added to them.
+            'uncredited': UncreditedEarnings.status(EarningsDeltaTracker._snapshots)
+                          if identity_ok else None,
         }
 
     # VPN interface name patterns (myst0..myst14+, wg0..wgN, tun0..tunN)
@@ -7680,6 +7836,11 @@ class MetricsCollector:
                             if 0 < delta <= MAX_J:
                                 earned = round(delta, 4)
                         daily_cli.append({'date': d['date'], 'earned': earned})
+                    try:
+                        UncreditedEarnings.mark_days(daily_cli, UncreditedEarnings.missed(
+                            snaps, UncreditedEarnings.paid_sessions()))
+                    except Exception as _unc_e:
+                        logger.warning(f'CLI earnings chart: uncredited days not determined: {_unc_e}')
                     earnings_chart_data = {'daily': daily_cli[-30:]}
                 except Exception:
                     earnings_chart_data = {'daily': []}
@@ -8750,7 +8911,9 @@ def _fleet_nodes_for_ui(nodes):
     for n in nodes:
         e, s, q = n.get('earnings') or {}, n.get('sessions') or {}, n.get('node_quality') or {}
         slim = {k: n.get(k) for k in keep}
-        slim['earnings'] = {'daily': e.get('daily'), 'unsettled': e.get('unsettled')}
+        slim['earnings'] = {'daily': e.get('daily'), 'unsettled': e.get('unsettled'),
+                            # v1.4.90: absent on a node with an older toolkit
+                            'uncredited': e.get('uncredited')}
         slim['sessions'] = {'active': s.get('active')}
         # v1.4.86: the quality score too, so a drop shows on the fleet page.
         slim['node_quality'] = {'uptime_24h_local': q.get('uptime_24h_local'),
@@ -8862,6 +9025,20 @@ def _shared_public_ip_groups(nodes):
             continue
         by_ip.setdefault(ip, []).append(n.get('label') or n.get('node_id') or '?')
     return [{'ip': ip, 'nodes': labels} for ip, labels in by_ip.items() if len(labels) > 1]
+
+
+def _shared_ip_with(node_id):
+    """Labels of the other online nodes on this node's public IP (v1.4.90)."""
+    with _per_node_lock:
+        others = [n for k, n in _per_node_metrics.items() if k != node_id]
+        me = _per_node_metrics.get(node_id)
+    if not me:
+        return []
+    marker = '\x00self'
+    for g in _shared_public_ip_groups([{**me, 'label': marker}, *others]):
+        if marker in g['nodes']:
+            return [x for x in g['nodes'] if x != marker]
+    return []
 
 
 def _fleet_forget_removed():
@@ -11565,8 +11742,11 @@ def get_fleet_node(node_id):
         node_data = _per_node_metrics.get(node_id)
     if not node_data:
         return jsonify({'error': f'Node {node_id} not found'}), 404
+    # v1.4.90: the node page says so too when this node shares its public IP.
+    _shares = _shared_ip_with(node_id)
     if not want_lists:
-        return jsonify(copy.deepcopy(_without_session_lists(node_data))), 200
+        return jsonify({**copy.deepcopy(_without_session_lists(node_data)),
+                        'shared_ip_with': _shares}), 200
     if not node_data.get('detail', True):
         entry = next((e for e in list(_node_registry) if e.get('id') == node_id), None)
         with _per_node_lock:
@@ -11590,7 +11770,7 @@ def get_fleet_node(node_id):
                             f'{FLEET_DETAIL_WAIT}s; serving its summary for now')
             with _per_node_lock:
                 node_data = _per_node_metrics.get(node_id, node_data)
-    return jsonify(copy.deepcopy(node_data)), 200
+    return jsonify({**copy.deepcopy(node_data), 'shared_ip_with': _shares}), 200
 
 
 @app.route('/fleet/restore', methods=['POST'])
@@ -12365,6 +12545,13 @@ def get_earnings_chart():
                 'gap':      d.get('gap', False),
             })
 
+        # v1.4.90: days whose total stood still although paid sessions ran on them.
+        try:
+            UncreditedEarnings.mark_days(daily_out, UncreditedEarnings.missed(
+                raw_rows, UncreditedEarnings.paid_sessions()))
+        except Exception as _unc_e:
+            logger.warning(f'earnings/chart: uncredited days not determined: {_unc_e}')
+
         # days = total calendar span (oldest to newest), regardless of gaps
         calendar_span = ((_date.fromisoformat(daily_out[-1]['date']) - _date.fromisoformat(daily_out[0]['date'])).days + 1) if daily_out else 0
 
@@ -12378,6 +12565,9 @@ def get_earnings_chart():
             'days':      calendar_span,
             'oldest':    daily_out[0]['date'] if daily_out else None,
             'newest':    daily_out[-1]['date'] if daily_out else None,
+            # v1.4.90: the day in the node's timezone. The browser compared with the
+            # UTC date, which is still yesterday after midnight east of Greenwich.
+            'today':     local_today(),
         }), 200
 
     except Exception as e:

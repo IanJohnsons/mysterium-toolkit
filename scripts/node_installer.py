@@ -7,13 +7,12 @@ Full interactive installer for the Mysterium node on any Linux distro.
 Supports:
   - APT install       (Debian / Ubuntu / Parrot / Mint / Pop / Kali)
   - Docker install    (any distro with Docker; the route for Fedora / RHEL,
-                       which have no Mysterium packages, and for Alpine)
-  - AUR install       (Arch / Manjaro / EndeavourOS)
+                       Arch and Alpine, for which Mysterium has no packages)
   - Manual .deb       (offline / specific version)
-  - Script install    (curl | bash — Mysterium official, Debian / Ubuntu only)
+  - Script install    (curl | bash — Mysterium official, offered on Ubuntu only)
 
 Author: Ian Johnsons
-License: CC BY-NC-SA 4.0
+License: AGPL-3.0
 """
 
 import subprocess
@@ -421,6 +420,16 @@ def detect_node():
 
 # ── Install methods ───────────────────────────────────────────────────────────
 
+def _script_keeps_apt_sources(distro):
+    """True where Mysterium's install.sh leaves the system's own package sources
+    alone: Ubuntu, by its exact ID, as the script tests it.
+
+    v1.4.90: on every other system — Debian, Raspberry Pi OS, Parrot, Kali, Mint —
+    the script adds Debian unstable to the apt sources (prepare_sources_list) and
+    leaves it there. The .deb install gives the same node without that."""
+    return distro.get('id') == 'ubuntu'
+
+
 def install_apt(distro):
     """Native install via apt. On Debian 12/13 (no apt-key), uses direct .deb download."""
     header("APT Install — Debian / Ubuntu / Parrot / Kali")
@@ -445,7 +454,7 @@ def install_apt(distro):
         c(CYAN, '·', "anyway is what leaves dpkg half-configured and apt unusable.")
         print()
 
-    if has_apt_key:
+    if has_apt_key and _script_keeps_apt_sources(distro):
         # install.sh runs `apt install -y wireguard myst` with no dry run.
         risky = _kernel_packages_needed_for('wireguard')
         if risky:
@@ -470,7 +479,7 @@ def install_apt(distro):
                 c(GREEN, '✓', "Service started!")
                 return True
 
-    # Debian 12/13: apt-key removed, PPA not supported — use direct .deb
+    # Everything but Ubuntu, and Ubuntu without apt-key: the .deb from GitHub.
     c(CYAN, '→', "Downloading latest .deb directly from GitHub releases...")
     return _install_deb_direct()
 
@@ -668,11 +677,16 @@ def install_docker_engine():
 
 
 def install_script():
-    """Install via the official Mysterium install script (Debian and Ubuntu based systems)."""
+    """Install via the official Mysterium install script (Ubuntu only)."""
     header("Script Install — Official Mysterium Installer")
 
     c(CYAN, '·', "Uses the official install.sh from mysteriumnetwork/node on GitHub.")
-    c(CYAN, '·', "For Debian and Ubuntu based systems only.")
+    if not _script_keeps_apt_sources(detect_distro()):
+        # Reached with --method script; the menu does not offer it here.
+        c(RED, '✗', "Not used on this system: the script would add Debian unstable to")
+        c(CYAN, '·', "your apt sources and leave it there. Nothing was installed.")
+        c(CYAN, '·', "The APT install gives the same node without that.")
+        return False
     print()
     val = ask("Continue? [Y/n]:", options=['y', 'Y', 'n', 'N', ''], default='y')
     if val.lower() == 'n':
@@ -777,36 +791,6 @@ def install_deb_manual():
         return False
 
 
-def install_arch():
-    """Install on Arch/Manjaro via AUR or manual."""
-    header("Arch Linux Install")
-
-    c(CYAN, '·', "Checking for yay/paru AUR helper...")
-    has_yay  = shutil.which('yay')  is not None
-    has_paru = shutil.which('paru') is not None
-
-    if has_yay or has_paru:
-        helper = 'yay' if has_yay else 'paru'
-        c(GREEN, '✓', f"Found: {helper}")
-        print()
-        val = ask(f"Install mysterium-node from AUR via {helper}? [Y/n]:",
-                  options=['y', 'Y', 'n', 'N', ''], default='y')
-        if val.lower() != 'n':
-            rc, _ = run(f"{helper} -S --noconfirm mysterium-node", timeout=300)
-            if rc == 0:
-                run(sudo("systemctl enable --now mysterium-node"))
-                if _service_active():
-                    c(GREEN, '✓', "Installed from AUR — the node is running.")
-                    return True
-                c(RED, '✗', "Installed from AUR, but the node did not start.")
-                return False
-    else:
-        c(YELLOW, '⚠', "No AUR helper found (yay/paru).")
-
-    c(CYAN, '·', "Falling back to Docker install...")
-    return install_docker()
-
-
 def install_alpine():
     """Install on Alpine Linux."""
     header("Alpine Linux Install")
@@ -902,8 +886,11 @@ def main(args=None):
         options[str(num)] = ('docker', False)
         num += 1
     elif pkg == 'pacman':
-        _p(f"  {CYAN}{num}{NC}. {BOLD}AUR install{NC} (recommended for Arch)")
-        options[str(num)] = ('arch', False)
+        # v1.4.90: no AUR install. That package is made by a third party, and the
+        # installer only installs what Mysterium itself publishes.
+        _p(f"  {CYAN}{num}{NC}. {BOLD}Docker install{NC} (recommended for {distro['pretty']})")
+        _p(f"     Mysterium publishes no Arch package — Docker is the official route here")
+        options[str(num)] = ('docker', False)
         num += 1
     elif pkg == 'apk':
         _p(f"  {CYAN}{num}{NC}. {BOLD}Docker install{NC} (recommended for Alpine)")
@@ -920,8 +907,8 @@ def main(args=None):
         options[str(num)] = ('deb', False)
         num += 1
 
-    if pkg == 'apt':
-        _p(f"  {CYAN}{num}{NC}. {BOLD}Official script{NC} — curl | bash (Debian / Ubuntu)")
+    if _script_keeps_apt_sources(distro):
+        _p(f"  {CYAN}{num}{NC}. {BOLD}Official script{NC} — curl | bash (Ubuntu)")
         options[str(num)] = ('script', False)
         num += 1
 
@@ -969,8 +956,6 @@ def main(args=None):
                       options=['y', 'Y', 'n', 'N', ''], default='y')
             if val.lower() != 'n':
                 success = install_docker()
-    elif method_key == 'arch':
-        success = install_arch()
     elif method_key == 'alpine':
         success = install_alpine()
     else:

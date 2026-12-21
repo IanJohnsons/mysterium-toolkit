@@ -6,7 +6,7 @@ are installing for the first time.
 
 **Contents**
 
-- [Install types in detail](#install-types-in-detail)
+- [How setup works](#how-setup-works)
 - [Fleet mode](#fleet-mode)
 - [Tailscale](#tailscale)
 - [TLS (HTTPS)](#tls-https)
@@ -32,7 +32,7 @@ There are no install types (v1.4.87). Setup looks at the node first and goes on 
 | A node is installed but stopped or restarting | Says so and offers to start it. It never installs a second node next to it. |
 | No node | Asks: **1** install a node here now, **2** no node here — use this toolkit only to watch other nodes, **3** stop. |
 
-**Choice 1** runs the node installer (`scripts/node_installer.py`, also available on its own and through `./start.sh` → N). It installs the official package and keeps the node as Mysterium ships it. apt's plan is simulated first. **The toolkit never installs a kernel, a boot loader or a kernel module (DKMS):** when apt's plan contains one, the install stops before anything changes, shows the packages and offers the Docker install of the node instead. This happens on systems whose running kernel is not the distribution's own (Parrot, a custom kernel): the node's `wireguard` dependency needs `wireguard-modules`, which on Debian only the kernel meta packages provide, and apt picks one — on Debian 13 the real-time kernel. The official install script runs the same `apt install wireguard myst`, so its path is checked the same way first. A plan that removes packages is shown and needs a yes; Enter means no. The dashboard's node update checks the same and refuses a version that would need a kernel package. The package asks you to accept Mysterium's terms itself. Setup then shows NodeUI's address and waits while you finish the onboarding, asks for the NodeUI password and checks that the identity is registered.
+**Choice 1** runs the node installer (`scripts/node_installer.py`, also available on its own and through `./start.sh` → N). It installs the official package and keeps the node as Mysterium ships it. apt's plan is simulated first. **The toolkit never installs a kernel, a boot loader or a kernel module (DKMS):** when apt's plan contains one, the install stops before anything changes, shows the packages and offers the Docker install of the node instead. This happens on systems whose running kernel is not the distribution's own (Parrot, a custom kernel): the node's `wireguard` dependency needs `wireguard-modules`, which on Debian only the kernel meta packages provide, and apt picks one — on Debian 13 the real-time kernel. The official install script runs the same `apt install wireguard myst`, so its path is checked the same way first. That script is offered on Ubuntu only: on Debian and its relatives it adds Debian unstable to the apt sources and leaves it there (`/etc/apt/sources.list.d/unstable.list`), while the .deb install gives the same node without that. On Fedora, Arch and Alpine, for which Mysterium publishes no package, the node is installed with Docker. A plan that removes packages is shown and needs a yes; Enter means no. The dashboard's node update checks the same and refuses a version that would need a kernel package. The package asks you to accept Mysterium's terms itself. Setup then shows NodeUI's address and waits while you finish the onboarding, asks for the NodeUI password and checks that the identity is registered.
 
 ![Step 0 when no node is found](images/setup-step0.png)
 
@@ -146,51 +146,35 @@ Every install follows the branch it is checked out on: `main` for releases, `dev
 - A branch whose version is lower than what runs now is refused: older code is not installed over data a newer version may already have changed. Going from `dev` back to `main` can therefore be chosen once `main` has reached the same version — after the next release; until then the dashboard says why not. Should the chosen branch fall behind after it was chosen, the update leaves the install where it is and switches once the branch has caught up.
 - Local changes to tracked files block the switch, and the dashboard names them.
 
-### Advanced: Mass Update via Ansible
+### Updating with Ansible
 
-For operators running 10+ nodes, [Ansible](https://www.ansible.com) provides a powerful alternative to the fleet update button — works even when the toolkit is down, scales to 100+ nodes, gives per-node terminal logs.
+The hourly timer and **Update** in the fleet view keep every install current; most fleets need nothing else. If you manage your machines with [Ansible](https://www.ansible.com) already, it can run the same update. It logs in over SSH and starts `update.sh`, so it also works while a toolkit is down.
 
-> Credit: this approach was suggested by a Mysterium community member. Thanks for sharing operational knowledge.
+> Credit: this approach was suggested by a Mysterium community member.
 
-**Install Ansible:**
-```bash
-pip install ansible
-# or: sudo apt install ansible
-```
+Install Ansible on the machine you work from (`sudo apt install ansible`) and make two files in one directory.
 
-**`ansible.cfg`** (in your working directory):
+**`ansible.cfg`**
 ```ini
 [defaults]
-remote_user = root
 inventory = nodes.txt
-host_key_checking = False
+
+[ssh_connection]
+ssh_args = -o StrictHostKeyChecking=accept-new
 ```
 
-**`nodes.txt`** — one IP per line:
-```
-203.0.113.10
-203.0.113.20
-192.168.1.50
-```
-
-**Update all nodes:**
-```bash
-# SSH key (recommended)
-ansible all --private-key ~/.ssh/id_rsa -m shell -a "bash ~/mysterium-toolkit/update.sh"
-
-# SSH + sudo password prompt
-ansible all -k -K -m shell -a "bash ~/mysterium-toolkit/update.sh"
-```
-
-**Mixed installs** (different users/paths per node) — use host variables in `nodes.txt`:
+**`nodes.txt`** — one line per machine: its address, the user the toolkit was installed as, and where it is installed. That is `root` and `/root/mysterium-toolkit` on many servers, your own user and home directory on a desktop or a Raspberry Pi.
 ```ini
-[vps]
 203.0.113.10 ansible_user=root toolkit_path=/root/mysterium-toolkit
-
-[desktop]
-203.0.113.20 ansible_user=user toolkit_path=/home/user/mysterium-toolkit
+192.168.1.50 ansible_user=pi   toolkit_path=/home/pi/mysterium-toolkit
 ```
-Then: `ansible all -m shell -a "bash {{ toolkit_path }}/update.sh"`
+
+**Update them all:**
+```bash
+ansible all -m shell -a "bash {{ toolkit_path }}/update.sh"
+```
+
+This uses your SSH key. For machines that take a password instead, add `-k`; Ansible then needs `sshpass`, and most systems refuse a password login for `root`. A sudo password is not needed: `update.sh` has its own sudo rule. `accept-new` stores a machine's SSH key the first time and refuses it when it changes later.
 
 ### Mysterium Node in Docker — Reading Stats
 
@@ -220,11 +204,9 @@ sudo docker run --cap-add NET_ADMIN --net host -d \
 
 ---
 
----
-
 ## Permissions
 
-The backend always runs as your normal user, never as root. Everything the dashboard changes as root goes through one helper, `bin/toolkit-helper.sh`, installed root-owned to `/usr/local/lib/mysterium-toolkit/toolkit-helper`. It has a closed list of actions, checks every argument and builds every file it writes itself; the dashboard passes names and numbers, never a command line, a path or file content. The copy in the repository is not the one sudo runs.
+The backend runs as the user the toolkit was installed as: your normal user, or root on a machine where you log in and install as root. Everything the dashboard changes as root goes through one helper, `bin/toolkit-helper.sh`, installed root-owned to `/usr/local/lib/mysterium-toolkit/toolkit-helper`. It has a closed list of actions, checks every argument and builds every file it writes itself; the dashboard passes names and numbers, never a command line, a path or file content. The copy in the repository is not the one sudo runs.
 
 `setup.sh` and `update.sh` write `/etc/sudoers.d/mysterium-toolkit` with three passwordless entries and nothing else — setup on every install since v1.4.87, before that only when a service already existed:
 
@@ -239,8 +221,6 @@ Earlier versions granted `bash`, `cat`, `tee` on wildcard paths, `systemctl … 
 **Where this stops.** The two update scripts sit in the install directory, which your user can edit, and every update installs code from the repository as root — the helper, the systemd units, the update itself. So the toolkit user is trusted: anyone who can change files in the install directory can become root through the next update, root-owned copies or not. Closing that needs updates that install only verified code (signed releases), which is a separate piece of work. What the helper does close is the realistic attack on a dashboard: values typed into or sent to the web interface can no longer reach a root command line, a file path or file content.
 
 To regenerate after an update: `./update.sh`
-
----
 
 ---
 
@@ -266,13 +246,7 @@ Offered during setup when the node runs on the same machine (not in a container)
 
 Detected via `systemd-detect-virt` and `hypervisor` flag in `/proc/cpuinfo`. On a VPS: CPU governor and IRQ tuning are skipped — these require bare-metal CPU frequency scaling access. All network tuning applies on both bare metal and VPS.
 
-Apply later via System Health → Fix All, or manually:
-
-```bash
-sudo python3 scripts/system_health.py --health-fix --health-persist
-```
-
----
+Apply later in the dashboard: System Health → Fix All.
 
 ---
 
@@ -293,7 +267,7 @@ The dashboard port is always opened. The node's UDP range is opened when the nod
 | Port | Protocol | Service |
 |------|----------|---------|
 | 5000 | TCP | Toolkit dashboard |
-| 10000–60000 | UDP | Mysterium P2P / NAT hole punching. Setup reads `udp.ports` from the node's `config.toml` and opens that exact range; `10000:60000` is the node default and the fallback when no config is found. If you change `udp.ports`, re-run setup so the firewall follows — a node listening on ports the firewall blocks fails inbound connections silently |
+| 10000–60000 | UDP | Mysterium P2P / NAT hole punching. Setup reads `udp.ports` from the node's `config-mainnet.toml` and opens that exact range; `10000:60000` is the node default and the fallback when no config is found. If you change `udp.ports`, re-run setup so the firewall follows — a node listening on ports the firewall blocks fails inbound connections silently |
 
 **Not opened, by design:**
 
@@ -311,8 +285,6 @@ Rules are persisted automatically:
 - `nftables` → written back to `/etc/nftables.conf`
 - `firewalld` → `--permanent` on all rules, then `--reload`
 - `ufw` → `ufw allow`; enabled automatically if inactive
-
----
 
 ---
 
@@ -396,16 +368,14 @@ JSON answers of 1 KB or more are sent gzip-compressed when the client asks for i
 
 ---
 
----
-
 ## Adding Security After Install
 
-Skipped fail2ban or Tailscale during setup? No need to reinstall. Run `./start.sh` and choose **option 9 — Security & Upgrades** at any time:
+Skipped fail2ban or Tailscale during setup? No need to reinstall. Run `./start.sh` and choose **Security & Upgrades** at any time (option 9; option 7 on an install without the web dashboard):
 
 ```bash
 cd mysterium-toolkit
 ./start.sh
-# → option 9: Security & Upgrades
+# → Security & Upgrades
 ```
 
 | Option | What it does |
@@ -413,10 +383,9 @@ cd mysterium-toolkit
 | 1 | Install fail2ban and protect port 5000 against brute force |
 | 2 | Install Tailscale — hides dashboard from internet |
 | 3 | Reconfigure sudoers — fix sudo permission issues |
+| 4 | TLS (HTTPS) — turn it on or off, or make a new certificate |
 
 After installing fail2ban, configure it via the **🛡 Security** tab in the dashboard. After installing Tailscale, run `sudo tailscale up` and authenticate — your Tailscale IP then appears in the Security tab.
-
----
 
 ---
 
@@ -474,8 +443,6 @@ sudo ufw allow in on tailscale0
 
 ---
 
----
-
 ## Data Management
 
 The **Data Management** card (below System Health) gives full control over all persistent storage.
@@ -492,6 +459,8 @@ The **Data Management** card (below System Health) gives full control over all p
 | System metrics | `backend/databases/system_metrics.db` | CPU, RAM, disk, temp | every 5 min |
 | Service events | `backend/databases/service_events.db` | Start/stop events | on change |
 | Uptime log | `config/uptime_log.json` | Poll cycles | every 10 min |
+
+**Paid sessions that were not credited** (v1.4.90). The earnings figures come from the first database: they are the rise of the node's lifetime total. The session archive holds what each session recorded, independently of that total. The toolkit looks for periods of 24 hours or longer in which the total did not rise and the sessions that started in them recorded at least 0.01 MYST. Those amounts are hatched in the chart, also for past days; while such a period lasts, the earnings card, the fleet overview and the terminal dashboard say **NOT CREDITED**. An amount belongs to the day its session started, so a long session can carry over from one day to the next. The two are never added together. A fleet card shows this once the node's own toolkit runs v1.4.90 or newer.
 
 All history is kept **indefinitely by default** — nothing is ever deleted automatically unless you explicitly enable it. Pruning only starts for a data type once you set and save a retention window for it in the Data Manager panel; that save also sets the opt-in flag the daily prune checks for. Editing `config/setup.json` by hand does **not** enable pruning — use the dashboard.
 
@@ -511,8 +480,6 @@ Once saved via the dashboard, the daily prune deletes rows older than your chose
 
 ---
 
----
-
 ## Compatibility
 
 | | Details |
@@ -521,7 +488,7 @@ Once saved via the dashboard, the daily prune deletes rows older than your chose
 | Node.js | 18 or newer with npm, for the web dashboard (setup installs both) |
 | Architectures | x86_64 · amd64 · aarch64 / arm64 · armv7l / armhf |
 | Distros | Debian · Ubuntu · Raspberry Pi OS · Parrot OS (tested); Fedora · Arch Linux (node through Docker). Without systemd (Alpine) there is no service or auto-update: start with `./start.sh` |
-| Environments | Bare metal · Docker · LXC · Proxmox · KVM VPS · Raspberry Pi |
+| Environments | Bare metal · LXC · Proxmox · KVM VPS · Raspberry Pi. The node may run in Docker; the toolkit itself runs on the host and has no Docker image |
 | Firewall | firewalld · ufw · nftables · iptables-nft · iptables-legacy |
 
 **armv6 (Pi Zero, Pi 1)** has no Node.js 18 build, so there is no web dashboard on those
@@ -535,21 +502,17 @@ Nothing for the toolkit to read; recorded here so the question is not reopened.
 
 ### Node versions: apt and GitHub can disagree
 
-The toolkit installs the Mysterium node through the project's own `install.sh`, which
-picks its package source itself — the toolkit adds no repository of its own. That
-source can lag behind the GitHub releases by days: node 1.39.2 was published on GitHub
+The node installer uses the `.deb` from Mysterium's GitHub releases, and on Ubuntu the
+project's own `install.sh`, which adds Mysterium's package repository (PPA). That
+repository can lag behind the GitHub releases by days: node 1.39.2 was published on GitHub
 while `apt` still offered 1.38.5, so `apt-get install --only-upgrade myst` reported
 everything was current.
 
-To install a newer release directly:
-
-```bash
-ARCH=$(dpkg --print-architecture)
-curl -fsSL -o /tmp/myst.deb \
-  "https://github.com/mysteriumnetwork/node/releases/download/<VERSION>/myst_linux_${ARCH}.deb"
-sudo dpkg -i /tmp/myst.deb && sudo apt-get install -f -y && rm -f /tmp/myst.deb
-myst --version
-```
+To install a newer release, use the update button in the Node Status card. It downloads
+the release for this machine, checks it against the checksum GitHub publishes, and stops
+when apt would want a kernel package. Do not install the `.deb` with `dpkg -i` followed by
+`apt-get install -f -y`: that second command accepts whatever apt proposes, and on a
+system whose kernel is not the distribution's own that can be another kernel.
 
 A later `apt upgrade` may put the repository version back once it catches up, which is
 harmless. From node 1.39.0 onwards the package also installs `myst-updater.timer`,
@@ -583,8 +546,6 @@ nodejs.org and a Debian snapshot for sqlite3, matched to the detected architectu
 
 ---
 
----
-
 ## CLI (Terminal Dashboard)
 
 ```bash
@@ -594,21 +555,17 @@ python cli/dashboard.py --url http://remote-node:5000 --interval 10
 
 Lightweight terminal UI using curses — no browser needed. Ideal for slow laptops or older Raspberry Pi devices. It reads the same backend `/metrics` API as the web dashboard, so its data is always in sync.
 
-**Pages:** `1` Status (node info, resources, quality, **observed-active consumers with wallets, and tunnels with idle status**) · `2` Earnings (unsettled, net earned, fiat value, history chart)
+**Pages:** `1` Status (node info, resources, quality, **connected consumers with their wallets, and tunnels with idle status**) · `2` Earnings (unsettled, net earned, fiat value, history chart)
 
-The Status page shows the same observed-active consumers as the web UI — the real consumer wallets seen in the node's session log within the last 10 minutes — plus the live tunnels with their idle/transferring state. Mysterium never exposes live sessions over any API, so this is the honest, non-guessed view of who is currently using the node.
+The Status page shows the same live consumers as the web dashboard, from the node's own live session list, plus the tunnels with their idle/transferring state. When the node does not give that list, it shows the consumers seen in the last 10 minutes, and the title says so.
 
 **Keys:** `Tab`/`1-2` page · `r` refresh · `t` theme · `T` test node · `h` health · `c` config · `w` restart node · `$` settle · `?` help · `q` quit · `+/-` adjust interval
-
----
 
 ---
 
 ## Re-install on existing machine
 
 Run `sudo ./setup.sh` again on a machine with a toolkit and it offers **Update this install** (keeps the configuration, runs every other step — service, helper, sudoers, timer, firewall — and starts the toolkit) or **Start over** (deletes `config/setup.json`, `.env`, the venv and the frontend build; tracked data and the fleet list stay).
-
----
 
 ---
 

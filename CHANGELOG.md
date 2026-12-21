@@ -4,6 +4,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 Releases before v1.4.0 are in [CHANGELOG-archive.md](CHANGELOG-archive.md).
 
+## v1.4.90
+
+- fix: **paid sessions no longer show as "nothing earned".** Every earnings figure is the rise of the node's lifetime total. That total can stand still while paid sessions go on — the node refuses a payment promise lower than the one it holds and does not say so — and the dashboard then showed 0.0000, labelled TRACKED, for as long as it lasted. The toolkit now compares the total with the session records. After 24 hours without a rise while at least 0.01 MYST was recorded in sessions, the earnings card, the fleet overview and the terminal dashboard say NOT CREDITED, with the amount and the date the total stopped. The earnings chart shows such days hatched, past days included. These amounts are never added to the earnings figures.
+- fix: the "at 100%" projection on a fleet card is left out while a node's total stands still; it was calculated from that 0.
+- fix: the earnings chart marks today by the node's timezone. It used the UTC date, so east of Greenwich the bar of the day before was marked in the first hours after midnight.
+- fix: **the notice about nodes on one public IP is on the fleet overview**, above the node cards, where it was announced. It sat in the bar of the single-node page and disappeared as soon as that page had loaded. A node's own page names the nodes it shares the address with.
+- fix: **the official install script is offered on Ubuntu only.** On Debian, Raspberry Pi OS, Parrot, Kali and Mint it adds Debian unstable to the apt sources and leaves it there. Those systems get the same node from the .deb on Mysterium's GitHub releases. The APT install used the script there too when `apt-key` existed.
+- fix: on Arch the installer offers Docker, as the README said. It offered an AUR package that Mysterium does not make.
+- fix: the terminal dashboard lists the node's live sessions, like the web dashboard, and says so when it has to fall back to the last ten minutes.
+- fix: the licence is AGPL-3.0 everywhere. The welcome screen named CC BY-NC-SA, and the README added a condition on commercial use that is not in the LICENSE file.
+- docs: **the manual node update with `dpkg -i` and `apt-get install -f -y` is gone from the reference.** On a system whose kernel is not the distribution's own, that command can install another kernel. The update button checks for it.
+- docs: README and REFERENCE checked against the code: nothing is pruned unless you save a retention window, eighteen health subsystems of which nine report only, what setup asks, where the update button writes its output, which user the backend runs as, `config-mainnet.toml`, `api.ipify.org` in the privacy list, the TLS option in Security & Upgrades. A command that did nothing is removed. The Ansible section is rewritten and tested: one inventory with a user and a path per machine, and SSH host keys checked.
+
 ## v1.4.89
 
 - fix: **↑ Out and ↓ In in the session lists were the wrong way round.** The node counts a session's bytes from the consumer's side: what it sent to the consumer is filed as `bytes_received`. The Active, History and Consumers lists, the session export and the per-wallet view showed that as In, while the tunnel counters above them count from the node's side. The same transfer read as Out above the list and as In inside it. Every list now counts from the node's side, like the tunnels.

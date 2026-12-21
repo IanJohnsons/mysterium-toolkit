@@ -1163,6 +1163,7 @@ class CLIDashboard:
             ('item', 'BUILDING',       'Not enough history yet — accumulating snapshots'),
             ('item', 'RATE LIMITED',   'Identity API blocked — history paused'),
             ('item', 'TRACKED',        'Delta tracking active — values from snapshot DB'),
+            ('item', 'NOT CREDITED',   "Paid sessions, but the node's total stands still"),
             ('blank','',''),
             ('head', 'Config overlay (c)'),
             ('item', 'e',              'Edit selected setting'),
@@ -1521,14 +1522,16 @@ class CLIDashboard:
 
         y = self._spacer(y)
 
-        # ── Consumers (observed active) ───────────────────────────────────
-        # Real consumer wallets seen in the node's session log within the last
-        # 10 min — the same observed-active data the web UI shows. The Mysterium
-        # node never exposes live sessions over the API, so this is the honest way
-        # to show who is currently using the node (no guessing).
-        observed = sess.get('observed_active', []) if 'sessions' in m else []
+        # ── Consumers ─────────────────────────────────────────────────────
+        # v1.4.90: the node's own live session list when it answers (the web
+        # dashboard has used it since v1.4.55); only without it, the sessions seen
+        # in the last 10 minutes, and the title says which of the two it is.
+        if sess.get('live_list'):
+            observed, _ctitle = sess.get('active_items') or [], 'CONSUMERS (live)'
+        else:
+            observed, _ctitle = sess.get('observed_active') or [], 'CONSUMERS (seen in the last 10 min)'
         if observed and y < ymax:
-            y = self._section(stdscr, y, w, 'CONSUMERS (observed active)', ACCENT, DIM, BOLD)
+            y = self._section(stdscr, y, w, _ctitle, ACCENT, DIM, BOLD)
             shown = 0
             for s in observed:
                 if y >= ymax or shown >= 12:
@@ -1704,6 +1707,7 @@ class CLIDashboard:
         is_rl     = src == 'rate_limited'
         is_bld    = src in ('building', 'sessions')
         wallet    = earn.get('wallet_address', '')
+        unc       = earn.get('uncredited') or {}   # None on an older backend
 
         def _fe(v): return f'{float(v):.4f}' if v is not None else '—'
 
@@ -1787,9 +1791,20 @@ class CLIDashboard:
             self._safe_addstr(stdscr, y, 4, '[BUILDING]', YELLOW | BOLD)
             self._safe_addstr(stdscr, y, 15, 'collecting history — needs 24h for daily, 7d for weekly', DIM)
             y += 1
+        elif is_trk and unc.get('active') and y < ymax:
+            # v1.4.90: 0.0000 under a green [TRACKED] read as "nothing earned"
+            # while the node was carrying paid sessions.
+            self._safe_addstr(stdscr, y, 4, '[NOT CREDITED]', YELLOW | BOLD)
+            self._safe_addstr(stdscr, y, 19, f"{_fe(unc.get('total'))} MYST in {unc.get('sessions', 0)} "
+                              f"paid sessions since {str(unc.get('since', ''))[:10]}", YELLOW)
+            y += 1
+            if y < ymax:
+                self._safe_addstr(stdscr, y, 4, "The node's earnings total has not risen since then. "
+                                  'Not included below.', DIM)
+                y += 1
         elif is_trk and y < ymax:
             self._safe_addstr(stdscr, y, 4, '[TRACKED]', GREEN | BOLD)
-            self._safe_addstr(stdscr, y, 14, 'delta-based — blockchain accurate', DIM)
+            self._safe_addstr(stdscr, y, 14, "from the node's own earnings total", DIM)
             y += 1
 
         if y < ymax and not is_bld:
@@ -1820,7 +1835,10 @@ class CLIDashboard:
             bar_area = max(10, w - 6)
             recent   = chart_days[-bar_area:]
             if recent:
-                max_e = max((d.get('earned', 0) for d in recent), default=0.0001) or 0.0001
+                # v1.4.90: a day the total missed shows its session amount, in yellow
+                def _amt(d):
+                    return d.get('uncredited') or d.get('earned', 0)
+                max_e = max((_amt(d) for d in recent), default=0.0001) or 0.0001
                 bar_h = min(5, ymax - y - 2)
                 try:
                     from datetime import date as _date
@@ -1829,14 +1847,14 @@ class CLIDashboard:
                     today_str = ''
                 col_chars = []
                 for d in recent:
-                    e    = d.get('earned', 0)
+                    e    = _amt(d)
                     fill = int(round((e / max_e) * bar_h)) if max_e > 0 else 0
-                    col_chars.append((fill, d.get('date','') == today_str, e))
+                    col_chars.append((fill, d.get('date','') == today_str, e, bool(d.get('uncredited'))))
                 for row in range(bar_h - 1, -1, -1):
                     if y >= ymax: break
-                    for col_idx, (filled, is_today, earned) in enumerate(col_chars):
-                        ch  = '█' if filled > row else ' '
-                        col = ACCENT if is_today else (GREEN if earned > 0 else DIM)
+                    for col_idx, (filled, is_today, earned, missed) in enumerate(col_chars):
+                        ch  = ('▒' if missed else '█') if filled > row else ' '
+                        col = YELLOW if missed else ACCENT if is_today else (GREEN if earned > 0 else DIM)
                         if 2 + col_idx < w:
                             self._safe_addstr(stdscr, y, 2 + col_idx, ch, col)
                     y += 1
@@ -1845,6 +1863,9 @@ class CLIDashboard:
                     lbl_r = recent[-1].get('date','')[-5:]
                     self._safe_addstr(stdscr, y, 2, lbl_l, DIM)
                     self._safe_addstr(stdscr, y, max(2, 2 + len(recent) - 5), lbl_r, DIM)
+                    y += 1
+                if y < ymax and any(c[3] for c in col_chars):
+                    self._safe_addstr(stdscr, y, 2, "▒ paid sessions not in the node's earnings total", YELLOW)
                     y += 1
 
     # ─────────────────────────────────────────────────────────────────────────

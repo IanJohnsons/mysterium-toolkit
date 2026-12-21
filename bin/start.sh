@@ -89,8 +89,8 @@ if [ ! -f "$AGREED_FILE" ] || [ "$AGREED_MAJOR" != "$CURRENT_MAJOR" ]; then
     echo "     interruptions arising from use of this software."
     echo
     echo "  5. LICENSE"
-    echo "     CC BY-NC-SA 4.0 — free for personal and community use."
-    echo "     Not for commercial use. Credit the author if redistributed."
+    echo "     AGPL-3.0 — free to use and modify. Modifications must be"
+    echo "     open source. The full text is in the LICENSE file."
     echo
     echo -e "  ${DIM}Author: Ian Johnsons  ·  Support: Mysterium Network Telegram${NC}"
     echo
