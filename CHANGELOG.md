@@ -4,6 +4,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 Releases before v1.4.0 are in [CHANGELOG-archive.md](CHANGELOG-archive.md).
 
+## v1.4.91
+
+- fix: **earnings count on days the node's total stands still.** The node's lifetime total can stand still for days while its sessions are paid. When it has not risen for 24 hours or longer, today, daily, weekly, monthly and the earnings chart now count what those sessions earned, on the web and in the terminal dashboard, past days included. Nothing is counted twice; lifetime and unsettled stay what the node reports.
+- fix: those days are ordinary filled bars in the theme's own colour. The hatched bars and the "not credited" texts of v1.4.90 are gone from the earnings card, the chart, the fleet overview, the terminal dashboard and the Help.
+- docs: README and REFERENCE follow.
+
 ## v1.4.90
 
 - fix: **paid sessions no longer show as "nothing earned".** Every earnings figure is the rise of the node's lifetime total. That total can stand still while paid sessions go on — the node refuses a payment promise lower than the one it holds and does not say so — and the dashboard then showed 0.0000, labelled TRACKED, for as long as it lasted. The toolkit now compares the total with the session records. After 24 hours without a rise while at least 0.01 MYST was recorded in sessions, the earnings card, the fleet overview and the terminal dashboard say NOT CREDITED, with the amount and the date the total stopped. The earnings chart shows such days hatched, past days included. These amounts are never added to the earnings figures.

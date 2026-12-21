@@ -1,6 +1,6 @@
 # Mysterium Node Toolkit
 
-![Version](https://img.shields.io/badge/version-1.4.90-brightgreen) ![License](https://img.shields.io/badge/license-AGPL--3.0-blue) ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey) ![Python](https://img.shields.io/badge/python-3.8%2B-blue)
+![Version](https://img.shields.io/badge/version-1.4.91-brightgreen) ![License](https://img.shields.io/badge/license-AGPL--3.0-blue) ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey) ![Python](https://img.shields.io/badge/python-3.8%2B-blue)
 
 A monitoring and management dashboard for [Mysterium Network](https://mysterium.network) VPN node operators. It runs on your own machine: no account, no cloud backend, no telemetry. Your session history, earnings and consumer data live in local SQLite files. A handful of public APIs are contacted for prices, node quality and update checks — every one of them is listed under [Privacy](#privacy).
 
@@ -133,7 +133,7 @@ journalctl -u mysterium-toolkit -f
 
 ![Earnings history](docs/images/03-earnings.png)
 
-**Earnings history** by day, week, month, or the full record. Built from ten-minute snapshots, so it survives node restarts and keeps going where the node API forgets. A hatched bar marks a day on which the node carried paid sessions while its earnings total did not rise; see [Not credited](#reading-the-numbers). Traffic, session archive and per-service analytics sit below it.
+**Earnings history** by day, week, month, or the full record. Built from ten-minute snapshots, so it survives node restarts and keeps going where the node API forgets. Traffic, session archive and per-service analytics sit below it.
 
 ![System health](docs/images/04-health.png)
 
@@ -157,7 +157,7 @@ A few things on screen are abbreviated. The same explanations are in the dashboa
 
 **`Up: 90.3% → 5.0774/day at 100%`** — the node was reachable for 90.3% of the last 24 hours. The figure after the arrow is today's earnings divided by that uptime: what the day would have produced had the node been reachable throughout. It is not extra income, it is the cost of the downtime. At 100% uptime it would only repeat today's number, so it is left out.
 
-**`NOT CREDITED`** — Today, daily, weekly and monthly are the rise of the node's own earnings total. That total can stand still while paid sessions go on: the node refuses a payment promise lower than the one it already holds, and says nothing about it. When the total has not risen for 24 hours while sessions recorded at least 0.01 MYST, the dashboard, the fleet overview and the terminal dashboard say so, with the amount from the session records and the date it stopped. That amount is never added to your earnings: whether it is still paid out is decided by the payment server, not by the node or the toolkit.
+**Days on which the total stands still** — Today, daily, weekly and monthly are the rise of the node's own earnings total. That total can stand still while sessions are paid: the node refuses a payment promise lower than the one it already holds. When it has not risen for 24 hours or longer, the toolkit counts what the paid sessions of that period earned. Lifetime and unsettled stay what the node reports.
 
 **NAT types** describe how your router exposes the node, and they matter for earnings:
 

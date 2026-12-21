@@ -4643,19 +4643,17 @@ class EarningsDeltaTracker:
         return result
 
 
-class UncreditedEarnings:
-    """Paid sessions that never reached the node's earnings total (v1.4.90).
+class SessionEarnings:
+    """What paid sessions earned while the node's lifetime total stood still (v1.4.91).
 
-    Every earnings figure is the rise of the node's lifetime total. That total is
-    the last Hermes promise the node stored, and it can stand still while paid
-    sessions go on: the node refuses a promise lower than the one it holds and says
-    nothing about it. The dashboard then showed 0.0000, labelled TRACKED, for days
-    on which the node had moved tens of GB in paid sessions.
+    Every earnings figure is the rise of the node's lifetime total. That total is the
+    last Hermes promise the node stored. The node refuses a promise lower than the one
+    it holds, so the total can stand still for days while sessions are paid, and the
+    dashboard then showed 0.0000 for those days. A session's tokens are published only
+    after Hermes accepted the payment, so for those periods they are what was earned.
 
-    This looks for periods of a day or longer in which the total did not rise, and
-    for what the sessions started in them recorded. What it finds is reported next
-    to the earnings and never added to them: it is not known whether those amounts
-    will be paid out.
+    Counted only for periods of a day or longer in which the total did not rise, so
+    nothing is counted twice. Lifetime and unsettled stay what the node reports.
     """
     MIN_MYST = 0.01               # less than this in a period proves nothing
     FLAT_MYST = 0.0001            # the node's total is stored with four decimals
@@ -4663,7 +4661,6 @@ class UncreditedEarnings:
     # A session needs a few minutes to its first payment, and the total is read
     # every ten: one that started just before the total rose was simply on its way.
     GRACE_SECS = 30 * 60
-    SNAPSHOT_MAX_AGE_SECS = 3 * 3600
     # A corrupted session row holds this instead of an amount.
     _INT64_MAX = 9223372036854775807
     # The identity the node answered with. local_provider_id() is still empty during
@@ -4675,19 +4672,15 @@ class UncreditedEarnings:
         t = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
         return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
 
-    @staticmethod
-    def _day(t):
-        return t.astimezone(TOOLKIT_TZ).strftime('%Y-%m-%d')
-
     @classmethod
     def paid_sessions(cls):
-        """[(started_at datetime, MYST)] of this node's stored paid sessions,
+        """[(started_at, ended_at, MYST)] of this node's stored paid sessions,
         without the network's own monitoring sessions."""
         with SessionDB._lock:
             conn = SessionDB._conn()
             try:
                 rows = conn.execute(
-                    "SELECT started_at, tokens FROM sessions "
+                    "SELECT started_at, duration_secs, tokens FROM sessions "
                     "WHERE service_type NOT IN ('monitoring', 'noop') "
                     "AND CAST(tokens AS REAL) > 0 AND provider_id IN (?, '')",
                     (local_provider_id() or cls.identity,)).fetchall()
@@ -4698,22 +4691,24 @@ class UncreditedEarnings:
             try:
                 tok = int(r['tokens'])
                 if tok < cls._INT64_MAX:
-                    out.append((cls._dt(r['started_at']), tok / 1e18))
-            except (TypeError, ValueError):
+                    t = cls._dt(r['started_at'])
+                    out.append((t, t + timedelta(seconds=int(r['duration_secs'] or 0)), tok / 1e18))
+            except (TypeError, ValueError, OverflowError):
                 continue
         return out
 
     @classmethod
     def flat_periods(cls, snapshots):
-        """[(start, end)] in which the total did not rise for PERIOD_SECS or more,
-        from snapshots oldest first. Skips the readings the chart skips: a total
-        never falls, nor jumps by 50 MYST."""
+        """[(start, end, rise)] in which the total did not rise for PERIOD_SECS or
+        more, from snapshots oldest first. rise: how much the first reading after
+        it was higher, None while the total still stands still. Skips the readings
+        the chart skips: a total never falls, nor jumps by 50 MYST."""
         out = []
         start = end = base = seen = None
 
-        def _close():
+        def _close(rise=None):
             if start is not None and (end - start).total_seconds() >= cls.PERIOD_SECS:
-                out.append((start, end))
+                out.append((start, end, rise))
         for s in snapshots or []:
             try:
                 t, life = cls._dt(s['time']), float(s.get('lifetime') or 0)
@@ -4725,73 +4720,56 @@ class UncreditedEarnings:
             if base is not None and life - base <= cls.FLAT_MYST:
                 end = t
                 continue
-            _close()
+            _close(None if base is None else life - base)
             start = end = t
             base = life
         _close()
         return out
 
     @classmethod
-    def missed(cls, snapshots, sessions, now=None):
-        """The flat periods in which sessions were paid, oldest first:
-        {'start', 'end', 'open', 'paid': [(started_at, MYST)]}. 'open' means the
-        total still stands still. A node nobody pays is just quiet."""
-        now = now or datetime.now(timezone.utc)
-        times = [s.get('time') for s in (snapshots or [])[-1:]]
-        last = cls._dt(times[0]) if times and times[0] else None
-        fresh = last is not None and (now - last).total_seconds() <= cls.SNAPSHOT_MAX_AGE_SECS
+    def missed(cls, snapshots, sessions):
+        """[(started_at, MYST)] of the paid sessions the total does not contain."""
         out = []
-        for start, end in cls.flat_periods(snapshots):
+        for start, end, rise in cls.flat_periods(snapshots):
             limit = end - timedelta(seconds=cls.GRACE_SECS)
-            paid = [(t, m) for t, m in sessions if start <= t <= limit]
-            if sum(m for _, m in paid) >= cls.MIN_MYST:
-                out.append({'start': start, 'end': end, 'paid': paid,
-                            'open': fresh and end == last})
+            # A session still running when the total rose again is in that rise.
+            paid = [(t, m) for t, stop, m in sessions
+                    if start <= t <= limit and not (rise is not None and stop > limit)]
+            amount = sum(m for _, m in paid)
+            # A total that caught up in one step contains them all already.
+            if amount >= cls.MIN_MYST and not (rise is not None and rise + cls.FLAT_MYST >= amount):
+                out.extend(paid)
         return out
 
     @classmethod
-    def mark_days(cls, days, periods):
-        """Set 'uncredited' (MYST) on each {'date': …} from the sessions of `periods`,
-        on the day a session started."""
-        by_day = {}
-        for p in periods:
-            for t, m in p['paid']:
-                d = cls._day(t)
+    def add_to_days(cls, days, snapshots):
+        """Add the missed sessions to 'earned' of each {'date', 'earned'}, on the
+        day a session started."""
+        try:
+            by_day = {}
+            for t, m in cls.missed(snapshots, cls.paid_sessions()):
+                d = t.astimezone(TOOLKIT_TZ).strftime('%Y-%m-%d')
                 by_day[d] = by_day.get(d, 0.0) + m
-        for d in days:
-            d['uncredited'] = round(by_day.get(d['date'], 0.0), 4)
+            for d in days:
+                if d['date'] in by_day:
+                    d['earned'] = round(d['earned'] + by_day[d['date']], 4)
+        except Exception as e:
+            logger.warning(f'SessionEarnings: chart shows the rise of the total only: {e}')
         return days
 
     @classmethod
-    def status(cls, snapshots, now=None):
-        """What the earnings card, the fleet cards and the CLI show.
-
-        active        the total stands still now, for a day or more, with paid sessions
-        since         when it last rose (only while active)
-        total         MYST in sessions started since then
-        last_paid_at  the last of those that carried a payment
-        daily, weekly, monthly   the part of each period the earnings figures lack
-        None when it could not be determined."""
+    def add_to_figures(cls, snapshots, daily, weekly, monthly, now=None):
+        """The three figures with the missed sessions of the last 1, 7 and 30 days
+        added. A figure that is None (not enough history yet) stays None."""
         now = now or datetime.now(timezone.utc)
         try:
-            periods = cls.missed(snapshots, cls.paid_sessions(), now)
-            cur = periods[-1] if periods and periods[-1]['open'] else None
-
-            def _last(days):
-                cut = now - timedelta(days=days)
-                return round(sum(m for p in periods for t, m in p['paid'] if t >= cut), 4)
-            return {
-                'active': cur is not None,
-                'since': cur['start'].isoformat() if cur else None,
-                'total': round(sum(m for _, m in cur['paid']), 4) if cur else 0.0,
-                'sessions': len(cur['paid']) if cur else 0,
-                'last_paid_at': max((t for t, m in cur['paid'] if m >= cls.FLAT_MYST),
-                                    default=cur['start']).isoformat() if cur else None,
-                'daily': _last(1), 'weekly': _last(7), 'monthly': _last(30),
-            }
+            missed = cls.missed(snapshots, cls.paid_sessions())
         except Exception as e:
-            logger.warning(f'UncreditedEarnings: status failed: {e}')
-            return None
+            logger.warning(f'SessionEarnings: figures show the rise of the total only: {e}')
+            return daily, weekly, monthly
+        return tuple(
+            v if v is None else round(v + sum(m for t, m in missed if t >= now - timedelta(days=n)), 4)
+            for v, n in ((daily, 1), (weekly, 7), (monthly, 30)))
 
 
 def _refresh_health_uptime(health):
@@ -5215,9 +5193,10 @@ class MetricsCollector:
             earnings_source = 'rate_limited'
         elif delta['source'] == 'delta':
             # Best case: delta tracking has enough history → accurate period breakdowns.
-            daily = delta['daily']
-            weekly = delta['weekly']
-            monthly = delta['monthly']
+            # v1.4.91: plus what sessions earned while the total stood still.
+            SessionEarnings.identity = identity_data.get('wallet_address') or SessionEarnings.identity
+            daily, weekly, monthly = SessionEarnings.add_to_figures(
+                EarningsDeltaTracker._snapshots, delta['daily'], delta['weekly'], delta['monthly'])
             earnings_source = 'delta'
         else:
             # Identity API OK but <24h of snapshot history.
@@ -5230,7 +5209,6 @@ class MetricsCollector:
             monthly = None
             earnings_source = 'building'
 
-        UncreditedEarnings.identity = identity_data.get('wallet_address') or UncreditedEarnings.identity
         return {
             'balance': identity_data['balance'],
             'unsettled': identity_data['unsettled'],
@@ -5248,10 +5226,6 @@ class MetricsCollector:
             # unavailable" whenever unsettled and session tokens were 0 — which is
             # simply a new node.
             'identity_reachable': bool(identity_ok),
-            # v1.4.90: paid sessions the node's total does not show. Separate from
-            # every figure above, never added to them.
-            'uncredited': UncreditedEarnings.status(EarningsDeltaTracker._snapshots)
-                          if identity_ok else None,
         }
 
     # VPN interface name patterns (myst0..myst14+, wg0..wgN, tun0..tunN)
@@ -7836,11 +7810,7 @@ class MetricsCollector:
                             if 0 < delta <= MAX_J:
                                 earned = round(delta, 4)
                         daily_cli.append({'date': d['date'], 'earned': earned})
-                    try:
-                        UncreditedEarnings.mark_days(daily_cli, UncreditedEarnings.missed(
-                            snaps, UncreditedEarnings.paid_sessions()))
-                    except Exception as _unc_e:
-                        logger.warning(f'CLI earnings chart: uncredited days not determined: {_unc_e}')
+                    SessionEarnings.add_to_days(daily_cli, snaps)
                     earnings_chart_data = {'daily': daily_cli[-30:]}
                 except Exception:
                     earnings_chart_data = {'daily': []}
@@ -8911,9 +8881,7 @@ def _fleet_nodes_for_ui(nodes):
     for n in nodes:
         e, s, q = n.get('earnings') or {}, n.get('sessions') or {}, n.get('node_quality') or {}
         slim = {k: n.get(k) for k in keep}
-        slim['earnings'] = {'daily': e.get('daily'), 'unsettled': e.get('unsettled'),
-                            # v1.4.90: absent on a node with an older toolkit
-                            'uncredited': e.get('uncredited')}
+        slim['earnings'] = {'daily': e.get('daily'), 'unsettled': e.get('unsettled')}
         slim['sessions'] = {'active': s.get('active')}
         # v1.4.86: the quality score too, so a drop shows on the fleet page.
         slim['node_quality'] = {'uptime_24h_local': q.get('uptime_24h_local'),
@@ -12545,12 +12513,8 @@ def get_earnings_chart():
                 'gap':      d.get('gap', False),
             })
 
-        # v1.4.90: days whose total stood still although paid sessions ran on them.
-        try:
-            UncreditedEarnings.mark_days(daily_out, UncreditedEarnings.missed(
-                raw_rows, UncreditedEarnings.paid_sessions()))
-        except Exception as _unc_e:
-            logger.warning(f'earnings/chart: uncredited days not determined: {_unc_e}')
+        # v1.4.91: days whose total stood still while sessions were paid.
+        SessionEarnings.add_to_days(daily_out, raw_rows)
 
         # days = total calendar span (oldest to newest), regardless of gaps
         calendar_span = ((_date.fromisoformat(daily_out[-1]['date']) - _date.fromisoformat(daily_out[0]['date'])).days + 1) if daily_out else 0
