@@ -830,22 +830,8 @@ case "$_ARCH" in
         pkg_install "sensors" "lm-sensors" "lm_sensors" "lm_sensors" "lm_sensors" ;;
 esac
 pkg_install "sqlite3" "sqlite3" "sqlite" "sqlite" "sqlite"
-# cpupower: the diagnostics tell an operator to run `cpupower frequency-set -g
-# performance` when the CPU is scaling below its maximum, and on a Pi that is a
-# real finding — one was throttled to 40% of its clock. Without the package the
-# advice fails at the first command, which teaches people to ignore the whole
-# report. Binary is `cpupower`; Debian ships it in linux-cpupower, and on a Pi
-# that pulls in kernel headers, so it is installed here rather than left to the
-# moment someone is already troubleshooting.
-# Skipped in a container: the governor belongs to the host. Detected inline
-# because IS_CONTAINER is not set until the kernel-tuning step further down, and
-# reading it here would test an empty variable that always passes.
-if ! systemd-detect-virt --container --quiet 2>/dev/null \
-   && ! grep -qE "docker|lxc|kubepods|containerd" /proc/1/cgroup 2>/dev/null; then
-    pkg_install "cpupower" "linux-cpupower" "kernel-tools" "kernel-tools" "cpupower"
-else
-    echo -e "  ${DIM}Skipping cpupower — CPU governor belongs to the host${NC}"
-fi
+# v1.4.93: cpupower and irqbalance are no longer installed — they served the CPU
+# governor and load balancing checks, which were removed.
 # v1.4.5: the node maps ports over UPnP by default (nat-port-mapping is on, traversal
 # is manual,upnp,holepunching). Without miniupnpc the toolkit could not see the router's
 # mapping table at all, so a failed mapping showed up only as quality 0.00 with no
@@ -866,20 +852,6 @@ if ! command -v sqlite3 &> /dev/null; then
         mkdir -p "$TOOLKIT_DIR/logs"
         curl -fsSL "$_SQLITE_URL" -o "$_SQLITE_DEB" 2>/dev/null &&             _sudo dpkg -i --force-depends "$_SQLITE_DEB" >/dev/null 2>&1 &&             rm -f "$_SQLITE_DEB" &&             echo -e "  ${GREEN}✓ sqlite3 installed from snapshot${NC}" ||             echo -e "  ${YELLOW}⚠ Could not install sqlite3 — some features may be limited${NC}"
     fi
-fi
-
-# irqbalance is a service, check differently
-if command -v irqbalance &> /dev/null || systemctl is-active irqbalance &> /dev/null 2>&1; then
-    echo -e "  ${GREEN}✓ irqbalance${NC}"
-else
-    echo -e "  ${YELLOW}⚠ irqbalance not found — installing...${NC}"
-    case "$PKG_MGR" in
-        apt)    _sudo apt-get install -y -qq irqbalance >/dev/null 2>&1 || true ;;
-        dnf|yum) _sudo dnf install -y irqbalance >/dev/null 2>&1 || true ;;
-        pacman) _sudo pacman -S --noconfirm irqbalance >/dev/null 2>&1 || true ;;
-        apk)    apk add irqbalance >/dev/null 2>&1 || true ;;
-    esac
-    command -v irqbalance >/dev/null 2>&1 && echo -e "  ${GREEN}✓ irqbalance installed${NC}" || echo -e "  ${YELLOW}⚠ irqbalance install failed (non-fatal)${NC}"
 fi
 
 # conntrack

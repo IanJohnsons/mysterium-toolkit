@@ -1,12 +1,16 @@
 """
 System Health Module — Mysterium Node Stability & Security
 ==========================================================
-Four subsystems, designed to be SAFE:
+Subsystems that check what a node needs, designed to be SAFE — among them:
 
 1. conntrack Table Management — monitor and expand table size only
-2. CPU Load Balancing — RPS/IRQ affinity across all cores
-3. Service Health Watchdog — detect hung/crashed Mysterium service
-4. Kernel Network Tuning — validate buffer sizes and IP forwarding
+2. Service Health Watchdog — detect hung/crashed Mysterium service
+3. Kernel Network Tuning — validate buffer sizes and IP forwarding
+4. Ports, NAT chain, firewall backend, NIC faults, dashboard exposure
+
+v1.4.93: CPU load balancing (RPS/irqbalance), the auto-RPS watcher, the CPU
+governor and BBR were removed. They tuned the host for packet rates a node does
+not reach, or changed only the machine's own TCP, not its consumers' traffic.
 
 SAFETY RULES (learned the hard way):
   - NEVER touch iptables (Mysterium manages its own)
@@ -234,15 +238,6 @@ def _install_package(package_name):
 
 # Required tools and their package names per distro
 REQUIRED_TOOLS = {
-    'irqbalance': {
-        'binary': 'irqbalance',
-        'apt': 'irqbalance',
-        'dnf': 'irqbalance',
-        'yum': 'irqbalance',
-        'pacman': 'irqbalance',
-        'apk': 'irqbalance',
-        'zypper': 'irqbalance',
-    },
     'ethtool': {
         'binary': 'ethtool',
         'apt': 'ethtool',
@@ -459,340 +454,6 @@ class ConntrackHealth:
 
 # =============================================================================
 # 2. CPU LOAD BALANCING
-# =============================================================================
-
-class CpuLoadBalance:
-    """Distribute network processing across all CPU cores via RPS.
-
-    Requires: irqbalance package
-    """
-
-    @staticmethod
-    def _get_cpu_count():
-        return os.cpu_count() or 1
-
-    @staticmethod
-    def _get_primary_iface():
-        rc, out, _ = _run(['ip', 'route', 'show', 'default'])
-        if rc == 0 and out:
-            match = re.search(r'dev\s+(\S+)', out)
-            if match:
-                return match.group(1)
-        return None
-
-    @staticmethod
-    def _get_rps_mask(iface):
-        path = f'/sys/class/net/{iface}/queues/rx-0/rps_cpus'
-        return _read_file(path)
-
-    @staticmethod
-    def _all_cores_mask():
-        n = CpuLoadBalance._get_cpu_count()
-        return format((1 << n) - 1, 'x')
-
-    @staticmethod
-    def scan():
-        result = {
-            'name': 'cpu_balance',
-            'title': 'CPU Load Balancing',
-            'status': 'ok',
-            'checks': [],
-            'recommendations': [],
-        }
-
-        cpus = CpuLoadBalance._get_cpu_count()
-        all_mask = CpuLoadBalance._all_cores_mask()
-
-        # v1.4.6: an IDS in af-packet mode does its own flow-based load balancing
-        # across worker threads. RPS on the same interface spreads packets a second
-        # time, by a different key, and the two disagree — measured on a Parrot
-        # laptop running Suricata with cluster_flow: a 2.6x spread in packets between
-        # workers and 0.41% drops overall, worst worker 0.64%. Not an error to fix
-        # automatically, since which one should give way depends on what the machine
-        # is for, but the operator should know the two are stacked.
-        _ids = next((s for s in ('suricata', 'snort', 'zeek')
-                     if _service_active(s)), None)
-        if _ids:
-            _primary_now = CpuLoadBalance._get_primary_iface()
-            _mask_now = (CpuLoadBalance._get_rps_mask(_primary_now) or '0').strip() if _primary_now else '0'
-            _rps_on_primary = _mask_now not in ('0', '00', '')
-            if _rps_on_primary:
-                result['checks'].append({
-                    'name': 'IDS on this interface',
-                    'status': 'warning',
-                    'detail': f'{_ids} is running and balances flows itself — RPS does it again',
-                })
-                result['recommendations'].append(
-                    f'{_ids} distributes packets across its own workers (af-packet, '
-                    f'cluster_flow). RPS on the same interface adds a second, different '
-                    f'distribution, which can leave workers unevenly loaded and reorder '
-                    f'packets. Fix & Lock leaves RPS off {_primary_now} and keeps it on '
-                    f'the tunnel interfaces, where no IDS is listening.'
-                )
-                if result['status'] == 'ok':
-                    result['status'] = 'warning'
-            else:
-                result['checks'].append({
-                    'name': 'IDS on this interface',
-                    'status': 'ok',
-                    'detail': f'{_ids} balances {_primary_now}; RPS is off there, as it should be',
-                })
-
-        # Check if irqbalance is installed
-        installed, msg = _ensure_tool('irqbalance')
-        if not installed:
-            result['checks'].append({
-                'name': 'irqbalance',
-                'status': 'warning',
-                'detail': 'Not installed — needed for IRQ distribution',
-            })
-            result['status'] = 'warning'
-            result['recommendations'].append('Install irqbalance')
-        else:
-            # Check if running
-            irqb_running = False
-            for proc in psutil.process_iter(['name']):
-                try:
-                    if proc.info['name'] == 'irqbalance':
-                        irqb_running = True
-                        break
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    pass
-
-            result['checks'].append({
-                'name': 'irqbalance',
-                'status': 'ok' if irqb_running else 'warning',
-                'detail': f'Running ({cpus} cores)' if irqb_running else 'Installed but not running',
-            })
-            if not irqb_running:
-                if result['status'] == 'ok':
-                    result['status'] = 'warning'
-                result['recommendations'].append('Start irqbalance service')
-
-        # Check primary NIC RPS
-        primary = CpuLoadBalance._get_primary_iface()
-        if primary:
-            rps = CpuLoadBalance._get_rps_mask(primary)
-            if rps and rps.replace('0', '').replace(',', ''):
-                clean = rps.replace(',', '').lstrip('0') or '0'
-                if int(clean, 16) >= int(all_mask, 16):
-                    result['checks'].append({
-                        'name': f'{primary} RPS',
-                        'status': 'ok',
-                        'detail': f'All {cpus} cores (mask: {all_mask})',
-                    })
-                else:
-                    result['checks'].append({
-                        'name': f'{primary} RPS',
-                        'status': 'warning',
-                        'detail': f'Partial (mask: {rps}, need: {all_mask})',
-                    })
-                    if result['status'] == 'ok':
-                        result['status'] = 'warning'
-            else:
-                # v1.4.6: RPS being off used to mean one of two things, both bad —
-                # not yet applied, or never configured. Since the IDS check it can
-                # also be the intended end state, and reporting "will apply shortly"
-                # there says the opposite of the line directly above it and keeps the
-                # whole subsystem amber for a machine that is correctly configured.
-                if _ids:
-                    result['checks'].append({
-                        'name': f'{primary} RPS',
-                        'status': 'ok',
-                        'detail': f'Off — left to {_ids}, which balances this interface itself',
-                    })
-                else:
-                    rps_service = Path('/etc/systemd/system/mysterium-rps-tuning.service')
-                    rps_script  = Path('/usr/local/bin/mysterium-rps-setup.sh')
-                    boot_pending = rps_service.exists() and rps_script.exists()
-                    result['checks'].append({
-                        'name': f'{primary} RPS',
-                        'status': 'warning',
-                        'detail': ('Disabled — boot service running, will apply shortly'
-                                   if boot_pending else
-                                   'Disabled — 1 core handles all packets'),
-                    })
-                    if result['status'] == 'ok':
-                        result['status'] = 'warning'
-
-        # Check VPN interface RPS
-        vpn_ifaces = [i for i in psutil.net_io_counters(pernic=True)
-                      if i.startswith(('myst', 'wg', 'tun'))]
-        if vpn_ifaces:
-            vpn_rps_ok = 0
-            vpn_no_queue = 0
-            vpn_unset = 0
-            for i in vpn_ifaces:
-                queue_path = Path(f'/sys/class/net/{i}/queues/rx-0/rps_cpus')
-                if not queue_path.exists():
-                    vpn_no_queue += 1
-                    vpn_rps_ok += 1  # No queue = kernel handles it, count as OK
-                    continue
-                mask = CpuLoadBalance._get_rps_mask(i)
-                if mask and mask.replace('0', '').replace(',', ''):
-                    vpn_rps_ok += 1
-                else:
-                    vpn_unset += 1
-
-            # Check if auto-RPS watcher is running (handles dynamic interfaces)
-            watcher_active = False
-            try:
-                rc, out, _ = _run(['systemctl', 'is-active', 'mysterium-rps-watcher.timer'])
-                watcher_active = rc == 0 and 'active' in out.lower()
-            except Exception:
-                pass
-
-            if vpn_no_queue == len(vpn_ifaces):
-                # All VPN interfaces are virtual (no RPS queue) — this is normal
-                result['checks'].append({
-                    'name': 'VPN RPS',
-                    'status': 'ok',
-                    'detail': f'{len(vpn_ifaces)} virtual tunnel(s) — kernel-managed',
-                })
-            elif vpn_rps_ok == len(vpn_ifaces):
-                result['checks'].append({
-                    'name': 'VPN RPS',
-                    'status': 'ok',
-                    'detail': f'{vpn_rps_ok}/{len(vpn_ifaces)} interfaces balanced',
-                })
-            elif vpn_unset > 0 and watcher_active:
-                # Unset interfaces exist but timer will fix within 30s — count as OK
-                result['checks'].append({
-                    'name': 'VPN RPS',
-                    'status': 'ok',
-                    'detail': f'{vpn_rps_ok}/{len(vpn_ifaces)} set — {vpn_unset} pending (auto-watcher active)',
-                })
-            else:
-                status = 'warning'
-                detail = f'{vpn_rps_ok}/{len(vpn_ifaces)} interfaces balanced'
-                if vpn_unset > 0:
-                    detail += f' — {vpn_unset} unset (enable auto-RPS watcher)'
-                result['checks'].append({
-                    'name': 'VPN RPS',
-                    'status': status,
-                    'detail': detail,
-                })
-                if result['status'] == 'ok':
-                    result['status'] = 'warning'
-                result['recommendations'].append(
-                    'Enable auto-RPS watcher: run health fix on rps_watcher subsystem'
-                )
-
-        return result
-
-    @staticmethod
-    def fix():
-        actions = []
-        all_mask = CpuLoadBalance._all_cores_mask()
-
-        # Step 1: Install irqbalance if missing
-        if not _is_installed('irqbalance'):
-            ok, msg = _install_tool('irqbalance')
-            actions.append({'action': msg, 'success': ok})
-            if not ok:
-                return {'name': 'cpu_balance', 'actions': actions, 'success': False}
-
-        # Step 2: Start irqbalance if not running
-        irqb_running = False
-        for proc in psutil.process_iter(['name']):
-            try:
-                if proc.info['name'] == 'irqbalance':
-                    irqb_running = True
-                    break
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                pass
-
-        if not irqb_running:
-            # Enable and start
-            _priv.run('systemctl', 'enable', 'irqbalance')
-            rc, _, err = _priv.run('systemctl', 'start', 'irqbalance')
-            actions.append({
-                'action': 'Start irqbalance',
-                'success': rc == 0,
-                'error': err if rc != 0 else None,
-            })
-
-        # Step 3: Set RPS on all interfaces
-        primary = CpuLoadBalance._get_primary_iface()
-        all_ifaces = []
-        # v1.4.6: skip the primary interface when an IDS is balancing it. Setting RPS
-        # there is what the scan warns about, so a Fix that sets it anyway leaves a
-        # warning no button can clear — and it stacks two different distributions on
-        # the same packets. The tunnel interfaces still get RPS, which is where it
-        # helps and where no IDS is listening.
-        _ids_here = next((s for s in ('suricata', 'snort', 'zeek')
-                          if _service_active(s)), None)
-        if primary and _ids_here:
-            # Clear whatever is already set, otherwise a mask applied before the IDS
-            # was installed keeps both distributions running and the scan keeps
-            # warning about a state no button changed.
-            _cleared = 0
-            try:
-                for q in sorted(Path(f'/sys/class/net/{primary}/queues/').glob('rx-*')):
-                    p = q / 'rps_cpus'
-                    if p.exists() and (_read_file(str(p)) or '0').strip() not in ('0', '00', ''):
-                        if _write_file(str(p), '0'):
-                            _cleared += 1
-            except Exception as e:
-                logger.debug(f"RPS clear on {primary} failed: {e}")
-            actions.append({
-                'action': (f'{primary}: RPS cleared on {_cleared} queue(s) — {_ids_here} '
-                           f'balances this interface itself' if _cleared else
-                           f'{primary}: RPS left off — {_ids_here} balances this interface itself'),
-                'success': True,
-            })
-        elif primary:
-            all_ifaces.append(primary)
-        vpn_ifaces = [i for i in psutil.net_io_counters(pernic=True)
-                      if i.startswith(('myst', 'wg', 'tun'))]
-        all_ifaces.extend(vpn_ifaces)
-
-        for iface_name in all_ifaces:
-            queue_path = Path(f'/sys/class/net/{iface_name}/queues/')
-            if not queue_path.exists():
-                if iface_name in vpn_ifaces:
-                    actions.append({
-                        'action': f'{iface_name}: virtual tunnel — kernel-managed (no RPS needed)',
-                        'success': True,
-                    })
-                continue
-            for queue_dir in queue_path.glob('rx-*'):
-                rps_path = queue_dir / 'rps_cpus'
-                if rps_path.exists():
-                    ok = _write_file(str(rps_path), all_mask)
-                    actions.append({
-                        'action': f'RPS {iface_name}/{queue_dir.name} → {all_mask}',
-                        'success': ok,
-                    })
-                flow_path = queue_dir / 'rps_flow_cnt'
-                if flow_path.exists():
-                    _write_file(str(flow_path), '32768')
-
-        # v1.4.6: the watcher timer rewrites the primary NIC every 30 seconds from
-        # its own script, so clearing RPS here without regenerating that script
-        # lasted less than a minute — and nothing on screen connected the two. The
-        # operator had to find a second Fix button under a different subsystem to
-        # make the first one stick. Regenerate it here when it exists.
-        try:
-            if Path(RPS_WATCHER_SCRIPT).exists():
-                _w = RpsWatcher.fix()
-                _wrote = [a for a in _w.get('actions', [])
-                          if 'Wrote' in a.get('action', '')]
-                if _wrote:
-                    actions.append({
-                        'action': 'Regenerated the RPS watcher script so it honours this setting',
-                        'success': all(a.get('success', True) for a in _wrote),
-                    })
-        except Exception as e:
-            actions.append({'action': 'Regenerate RPS watcher script',
-                            'success': False, 'error': str(e)[:100]})
-
-        return {'name': 'cpu_balance', 'actions': actions,
-                'success': all(a.get('success', True) for a in actions) if actions else True}
-
-
-# =============================================================================
-# 3. SERVICE HEALTH WATCHDOG
 # =============================================================================
 
 class ServiceWatchdog:
@@ -2767,137 +2428,6 @@ class ProcessCleanup:
                 'success': all(a.get('success', True) for a in actions)}
 
 
-# =============================================================================
-# 9. AUTO-RPS WATCHER — Dynamic VPN interface RPS management
-# =============================================================================
-
-RPS_WATCHER_TIMER = 'mysterium-rps-watcher.timer'
-RPS_WATCHER_SERVICE = 'mysterium-rps-watcher.service'
-RPS_WATCHER_SCRIPT = '/usr/local/bin/mysterium-rps-watcher.sh'
-
-
-class RpsWatcher:
-    """Auto-apply RPS to dynamically created VPN interfaces.
-
-    WireGuard/Mysterium tunnels are ephemeral — they appear and disappear as
-    consumers connect and disconnect. A one-shot boot script misses interfaces
-    created after boot. This subsystem installs a lightweight systemd timer
-    that runs every 30s to set rps_cpus on any new VPN interface.
-    """
-
-    @staticmethod
-    def scan():
-        result = {
-            'name': 'rps_watcher',
-            'title': 'Auto-RPS Watcher',
-            # v1.4.40: report only. Installing a script plus systemd units is a
-            # lasting change to someone's machine, and RPS only pays off at packet
-            # rates a node does not reach.
-            'fixable': False,
-            'status': 'ok',
-            'checks': [],
-            'recommendations': [],
-        }
-
-        # Check 1: Is the timer installed?
-        timer_installed = Path(f'/etc/systemd/system/{RPS_WATCHER_TIMER}').exists()
-
-        # Check 2: Is the timer active?
-        timer_active = False
-        if timer_installed:
-            rc, out, _ = _run(['systemctl', 'is-active', RPS_WATCHER_TIMER])
-            timer_active = rc == 0 and 'active' in out.lower()
-
-        # Check 3: Is the script present?
-        script_exists = Path(RPS_WATCHER_SCRIPT).exists()
-
-        # Check 4: Count current unset VPN interfaces
-        cpu_count = os.cpu_count() or 1
-        all_mask = format((1 << cpu_count) - 1, 'x')
-        vpn_ifaces = [i for i in (psutil.net_io_counters(pernic=True) or {})
-                      if i.startswith(('myst', 'wg', 'tun'))]
-        unset_count = 0
-        virtual_count = 0
-        for iface in vpn_ifaces:
-            queue_path = Path(f'/sys/class/net/{iface}/queues/rx-0/rps_cpus')
-            if not queue_path.exists():
-                virtual_count += 1
-                continue
-            try:
-                current = queue_path.read_text().strip().replace(',', '').lstrip('0') or '0'
-                if current == '0':
-                    unset_count += 1
-            except (OSError, PermissionError):
-                pass
-
-        if timer_active:
-            result['checks'].append({
-                'name': 'Timer',
-                'status': 'ok',
-                'detail': f'Active — scanning every 30s',
-            })
-        elif timer_installed:
-            result['status'] = 'warning'
-            result['checks'].append({
-                'name': 'Timer',
-                'status': 'warning',
-                'detail': 'Installed but not running',
-            })
-            result['recommendations'].append('Start timer: systemctl start mysterium-rps-watcher.timer')
-        else:
-            result['status'] = 'warning'
-            result['checks'].append({
-                'name': 'Timer',
-                'status': 'warning',
-                'detail': 'Not installed',
-            })
-            result['recommendations'].append('Run health fix to install auto-RPS watcher')
-
-        # Interface summary
-        total = len(vpn_ifaces)
-        detail_parts = []
-        if total > 0:
-            if virtual_count > 0:
-                detail_parts.append(f'{virtual_count} virtual (kernel-managed)')
-            managed = total - virtual_count - unset_count
-            if managed > 0:
-                detail_parts.append(f'{managed} RPS set')
-            if unset_count > 0:
-                detail_parts.append(f'{unset_count} unset')
-        else:
-            detail_parts.append('No VPN interfaces')
-
-        iface_status = 'ok'
-        if unset_count > 0 and not timer_active:
-            iface_status = 'warning'
-        elif unset_count > 0 and timer_active:
-            iface_status = 'ok'  # Timer will fix on next cycle
-
-        result['checks'].append({
-            'name': 'VPN Interfaces',
-            'status': iface_status,
-            'detail': f'{total} tunnels — ' + ', '.join(detail_parts),
-        })
-
-        return result
-
-    @staticmethod
-    def fix():
-        """Report only — see the class docstring and the v1.4.40 changelog.
-
-        A monitoring tool does not reconfigure the machine it is watching. What
-        this subsystem can change is system-wide and long-lived, so it belongs to
-        whoever administers the host: the scan says what it sees and gives the
-        command, and they decide. Pressing a button must never be the reason a
-        working system changes.
-        """
-        return {'name': 'rps_watcher', 'actions': [{
-            'action': 'Report only — this installs a script and systemd units on your machine. RPS spreads network interrupts across cores and only pays off at packet rates a node does not normally reach',
-            'success': True,
-            'skipped': True,
-        }], 'success': True}
-
-
 class SwapHealth:
     """Ensure the system has adequate swap space.
 
@@ -3061,404 +2591,6 @@ class SwapHealth:
         }], 'success': True}
 
 
-class CpuGovernorHealth:
-    """Dynamic CPU frequency governor based on active VPN session load.
-
-    Instead of pinning all cores to 'performance' always (wastes power,
-    heats up the CPU at idle), the toolkit adjusts the governor based on
-    how many active sessions the node is serving:
-
-      0 sessions         → powersave  (minimum power, node is idle)
-      1–5 sessions       → schedutil  (kernel-managed, adapts to actual load)
-      6+ sessions        → performance (maximum throughput, high load)
-
-    'schedutil' is the best middle ground for a VPN node: it ramps up
-    instantly when the scheduler sees load, and drops back when idle.
-    This keeps the CPU cool during quiet periods without sacrificing
-    throughput when clients are active.
-
-    Thresholds are conservative — it's fine to run schedutil even with
-    10+ sessions if your hardware handles it well thermally.
-    """
-
-    # Load thresholds
-    THRESH_PERFORMANCE = 6    # 6+ sessions → performance
-    THRESH_SCHEDUTIL   = 1    # 1–5 sessions → schedutil
-    # Below THRESH_SCHEDUTIL → powersave
-
-    # Alias — referenced by persist code and health panel
-    TARGET_GOVERNOR = 'performance' 
-
-    # Governor preference order (most preferred for the load band)
-    FALLBACK_CHAIN = ['schedutil', 'ondemand', 'conservative', 'powersave']
-
-    @staticmethod
-    def _get_cpu_count():
-        return os.cpu_count() or 1
-
-    @staticmethod
-    def _get_governors():
-        """Return list of (cpu_index, current_governor) for all cores."""
-        governors = []
-        for i in range(CpuGovernorHealth._get_cpu_count()):
-            path = f'/sys/devices/system/cpu/cpu{i}/cpufreq/scaling_governor'
-            gov = _read_file(path)
-            if gov:
-                governors.append((i, gov))
-        return governors
-
-    @staticmethod
-    def _get_available_governors(cpu_index=0):
-        path = f'/sys/devices/system/cpu/cpu{cpu_index}/cpufreq/scaling_available_governors'
-        avail = _read_file(path)
-        return avail.split() if avail else []
-
-    @staticmethod
-    def _get_cur_freq_mhz(cpu_index=0):
-        path = f'/sys/devices/system/cpu/cpu{cpu_index}/cpufreq/scaling_cur_freq'
-        val = _read_file(path)
-        return int(val) // 1000 if val else None
-
-    @staticmethod
-    def _get_max_freq_mhz(cpu_index=0):
-        path = f'/sys/devices/system/cpu/cpu{cpu_index}/cpufreq/scaling_max_freq'
-        val = _read_file(path)
-        return int(val) // 1000 if val else None
-
-    @staticmethod
-    def target_for_load(session_count):
-        """Return the appropriate governor name for a given session count."""
-        if session_count >= CpuGovernorHealth.THRESH_PERFORMANCE:
-            return 'performance'
-        elif session_count >= CpuGovernorHealth.THRESH_SCHEDUTIL:
-            return 'schedutil'
-        else:
-            return 'powersave'
-
-    @staticmethod
-    def _best_available(preferred, avail):
-        """Return preferred if available, else best fallback from avail."""
-        if preferred in avail:
-            return preferred
-        for fb in CpuGovernorHealth.FALLBACK_CHAIN:
-            if fb in avail:
-                return fb
-        return avail[0] if avail else preferred
-
-    @staticmethod
-    def adjust_for_sessions(session_count):
-        """Set governor based on active session count. Called from the slow tier.
-        Returns (governor_set, changed_cores) or (None, 0) if cpufreq unavailable.
-        """
-        governors = CpuGovernorHealth._get_governors()
-        if not governors:
-            return None, 0
-        avail = CpuGovernorHealth._get_available_governors()
-        if not avail:
-            return None, 0
-
-        target = CpuGovernorHealth.target_for_load(session_count)
-        actual = CpuGovernorHealth._best_available(target, avail)
-
-        changed = 0
-        for i, current_gov in governors:
-            if current_gov == actual:
-                continue
-            path = f'/sys/devices/system/cpu/cpu{i}/cpufreq/scaling_governor'
-            if _write_file(path, actual):
-                changed += 1
-
-        if changed == 0 and _is_installed('cpupower'):
-            rc, _, _ = _priv.run('governor-set', actual)
-            if rc == 0:
-                changed = len(governors)
-
-        if changed > 0:
-            import logging as _lg
-            _lg.getLogger(__name__).info(
-                f'CpuGovernor: {changed} core(s) → {actual} '
-                f'(sessions={session_count}, target={target})'
-            )
-        return actual, changed
-
-    @staticmethod
-    def scan():
-        result = {
-            'name': 'cpu_governor',
-            'title': 'CPU Governor (adaptive)',
-            'status': 'ok',
-            'checks': [],
-            'recommendations': [],
-            # Adaptive by design: the watcher adjusts the governor as sessions
-            # come and go. There is nothing for a one-off fix to do.
-            'fixable': False,
-        }
-
-        profile = get_profile()
-
-        governors = CpuGovernorHealth._get_governors()
-        if not governors:
-            result['checks'].append({
-                'name': 'Governor',
-                'status': 'ok',
-                'detail': 'cpufreq not available (hardware-managed)',
-            })
-            return result
-
-        # On laptops the OS manages the governor for battery/thermal reasons.
-        # Any governor is acceptable — do not warn or suggest changes.
-        if profile['is_laptop']:
-            current_govs = set(g for _, g in governors)
-            result['checks'].append({
-                'name': 'Governor',
-                'status': 'ok',
-                'detail': f'Laptop detected — OS-managed governor OK ({", ".join(current_govs)})',
-            })
-            return result
-
-        # On VMs the hypervisor controls CPU frequency — cpufreq is a passthrough.
-        # Changing governor has no real effect; skip all warnings.
-        if profile['is_vm'] or profile['is_container']:
-            current_govs = set(g for _, g in governors)
-            result['checks'].append({
-                'name': 'Governor',
-                'status': 'ok',
-                'detail': f'VM/container — CPU frequency managed by hypervisor ({", ".join(current_govs)})',
-            })
-            return result
-
-        avail = CpuGovernorHealth._get_available_governors()
-        current_govs = set(g for _, g in governors)
-        n = len(governors)
-
-        result['checks'].append({
-            'name': 'Governor',
-            'status': 'ok',
-            'detail': f'All {n} cores: {", ".join(current_govs)}',
-        })
-
-        # Thresholds info
-        result['checks'].append({
-            'name': 'Mode',
-            'status': 'ok',
-            'detail': (
-                f'0 sess → powersave · '
-                f'1–{CpuGovernorHealth.THRESH_PERFORMANCE - 1} sess → schedutil · '
-                f'{CpuGovernorHealth.THRESH_PERFORMANCE}+ sess → performance'
-            ),
-        })
-
-        cur = CpuGovernorHealth._get_cur_freq_mhz(0)
-        mx  = CpuGovernorHealth._get_max_freq_mhz(0)
-        if cur and mx:
-            pct = int(cur * 100 / mx)
-            result['checks'].append({
-                'name': 'Frequency',
-                'status': 'ok',
-                'detail': f'{cur} / {mx} MHz ({pct}%)',
-            })
-
-        if avail:
-            result['checks'].append({
-                'name': 'Available',
-                'status': 'ok',
-                'detail': ', '.join(avail),
-            })
-
-        # Warn if cpufreq not writeable (no sudo) — governor won't adapt
-        test_path = f'/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor'
-        can_write = _write_file(test_path, governors[0][1])  # write same value = no-op
-        if not can_write and not _is_installed('cpupower'):
-            result['status'] = 'warning'
-            result['checks'].append({
-                'name': 'Permissions',
-                'status': 'warning',
-                'detail': 'Cannot write scaling_governor — run setup.sh to fix sudoers',
-            })
-            result['recommendations'].append('Run setup.sh to configure sudoers for governor control')
-
-        return result
-
-    @staticmethod
-    def fix():
-        """Report only — v1.4.40.
-
-        Writing scaling_governor changes how the whole machine clocks, for every
-        workload on it, not just the node. A node spends its time waiting on
-        packets, so there is little to win and the setting is the operator's to
-        make. adjust_for_sessions() is opt-in since v1.4.41: the background loop
-        only calls it when manage_cpu_governor is true in config/setup.json.
-        """
-        return {'name': 'cpu_governor', 'actions': [{
-            'action': 'Report only — the CPU governor is a system-wide setting. To set it '
-                      'yourself: sudo cpupower frequency-set -g schedutil (or write '
-                      '/sys/devices/system/cpu/cpu*/cpufreq/scaling_governor)',
-            'success': True,
-            'skipped': True,
-        }], 'success': True}
-
-
-class BbrCongestion:
-    """BBR TCP congestion control — informational since v1.4.61.
-
-    BBR (Bottleneck Bandwidth and RTT) is a congestion control algorithm
-    developed by Google. Compared to the default CUBIC it gets more out of lossy
-    links and keeps latency lower under load — for TCP connections that start or
-    end on this machine.
-
-    That is the limit, and it is why this subsystem no longer warns. A node
-    forwards its consumers' traffic: WireGuard (UDP) to the Pi, then routed on.
-    Congestion control is done by the two ends of each TCP connection — the
-    consumer's device and the website — never by a machine forwarding packets in
-    between. BBR here changes the node's own TCP (TequilAPI, Hermes, the broker,
-    the toolkit), not what consumers get through the tunnel. Until v1.4.61 the
-    scan said "bbr gives better VPN throughput" and raised a warning on every
-    node running the kernel default, which sent operators after a gain that does
-    not exist.
-
-    Required: Linux 4.9+ kernel (standard on Debian 10+, Ubuntu 18.04+)
-
-    SAFETY:
-    - Only changes the congestion control algorithm — no structural change
-    - fq qdisc is the recommended pair for BBR (upstream default)
-    - Reverts cleanly via unpersist
-    - Falls back gracefully if kernel module unavailable
-    """
-
-    TARGET_CC = 'bbr'
-    TARGET_QDISC = 'fq'
-
-    @staticmethod
-    def scan():
-        result = {
-            'name': 'bbr',
-            'title': 'BBR Congestion Control',
-            'status': 'ok',
-            'checks': [],
-            'recommendations': [],
-        }
-
-        # Current congestion control
-        current_cc = _sysctl_get('net.ipv4.tcp_congestion_control')
-        current_qdisc = _sysctl_get('net.core.default_qdisc')
-
-        if current_cc is None:
-            result['checks'].append({
-                'name': 'TCP CC',
-                'status': 'ok',
-                'detail': 'sysctl not available',
-            })
-            return result
-
-        if current_cc == BbrCongestion.TARGET_CC:
-            result['checks'].append({
-                'name': 'TCP CC',
-                'status': 'ok',
-                'detail': 'bbr active',
-            })
-        else:
-            result['status'] = 'info'
-            result['checks'].append({
-                'name': 'TCP CC',
-                'status': 'info',
-                'detail': f'{current_cc} (kernel default) — BBR is optional',
-            })
-            result['recommendations'].append(
-                'Optional. BBR only changes TCP that starts or ends on this machine (node API, '
-                'Hermes, broker, toolkit). Consumer traffic is forwarded through the tunnel and '
-                'is not affected, so it does not change what the node earns.')
-
-        if current_qdisc:
-            if current_qdisc == BbrCongestion.TARGET_QDISC:
-                result['checks'].append({
-                    'name': 'Queue disc',
-                    'status': 'ok',
-                    'detail': 'fq (recommended for BBR)',
-                })
-            else:
-                # Since Linux 4.13 BBR paces by itself; fq is the usual pair, not a requirement.
-                result['checks'].append({
-                    'name': 'Queue disc',
-                    'status': 'info' if current_cc == 'bbr' else 'ok',
-                    'detail': f'{current_qdisc} — fq is the usual pair for BBR'
-                              if current_cc == 'bbr' else current_qdisc,
-                })
-                if current_cc == 'bbr' and result['status'] == 'ok':
-                    result['status'] = 'info'
-
-        # Check if bbr module is loaded
-        rc, out, _ = _run(['lsmod'])
-        bbr_loaded = rc == 0 and 'tcp_bbr' in out
-        result['checks'].append({
-            'name': 'Module',
-            # BBR active without the module means it is built into the kernel.
-            'status': 'ok',
-            'detail': ('tcp_bbr loaded' if bbr_loaded
-                       else 'built into the kernel' if current_cc == 'bbr'
-                       else f'tcp_bbr not loaded (not needed for {current_cc})'),
-        })
-
-        # Check persistence
-        sysctl_file = Path('/etc/sysctl.d/99-mysterium-node.conf')
-        persisted = False
-        if sysctl_file.exists():
-            try:
-                content = sysctl_file.read_text()
-                persisted = 'bbr' in content
-            except Exception:
-                pass
-        result['checks'].append({
-            'name': 'Persistence',
-            'status': 'ok' if (persisted or current_cc != 'bbr') else 'info',
-            'detail': 'Persisted in sysctl.d' if persisted
-                      else ('Not persisted (reverts on reboot)' if current_cc == 'bbr'
-                            else 'Nothing to persist — BBR is not in use'),
-        })
-        if not persisted and current_cc == 'bbr' and result['status'] == 'ok':
-            result['status'] = 'info'
-            result['recommendations'].append('Persist BBR if you want it to survive reboots')
-
-        return result
-
-    @staticmethod
-    def fix():
-        """Load tcp_bbr module and enable BBR + fq."""
-        actions = []
-
-        # Load the module
-        rc, _, err = _priv.run('modprobe', 'tcp_bbr')
-        if rc == 0:
-            actions.append({'action': 'modprobe tcp_bbr', 'success': True})
-        else:
-            # Check if it's built-in (no .ko file needed)
-            rc2, out2, _ = _run(['lsmod'])
-            if 'tcp_bbr' in (out2 or ''):
-                actions.append({'action': 'tcp_bbr already built into kernel', 'success': True})
-            else:
-                actions.append({
-                    'action': 'modprobe tcp_bbr',
-                    'success': False,
-                    'error': (err or 'module not available')[:80],
-                })
-                # BBR not available on this kernel — don't fail hard, just report
-                return {'name': 'bbr', 'actions': actions, 'success': False}
-
-        # Set congestion control
-        ok = _sysctl_set('net.ipv4.tcp_congestion_control', 'bbr')
-        actions.append({'action': 'net.ipv4.tcp_congestion_control = bbr', 'success': ok})
-
-        # Set fq qdisc (recommended companion for BBR)
-        ok2 = _sysctl_set('net.core.default_qdisc', 'fq')
-        actions.append({'action': 'net.core.default_qdisc = fq', 'success': ok2})
-
-        return {'name': 'bbr', 'actions': actions,
-                'success': all(a.get('success', True) for a in actions)}
-
-
-# =============================================================================
-# 13. NIC CHECKSUM OFFLOAD
-# =============================================================================
-
 class NicChecksumOffload:
     """Detect and disable failing hardware RX checksum offload.
 
@@ -3467,7 +2599,8 @@ class NicChecksumOffload:
     Each error is a packet dropped mid-VPN-session.
 
     Fix: disable hardware RX checksum (rx off), force CPU checksumming.
-    CPU cost is negligible on modern hardware — a single SHA256 per packet.
+    CPU cost is small on modern hardware: a ones'-complement sum over each packet,
+    far cheaper than the encryption the tunnel already does.
 
     SAFETY:
     - Only disables RX checksum offload, nothing else
@@ -3961,7 +3094,6 @@ class NatChainHealth:
 
 SUBSYSTEMS = [
     ConntrackHealth,
-    CpuLoadBalance,
     ServiceWatchdog,
     KernelTuning,
     NicCoalescing,
@@ -3972,10 +3104,7 @@ SUBSYSTEMS = [
     PortMapping,
     DashboardExposure,
     ProcessCleanup,
-    RpsWatcher,
     SwapHealth,
-    CpuGovernorHealth,
-    BbrCongestion,
 ]
 
 
@@ -3997,7 +3126,7 @@ def scan_all():
 
     # v1.4.42: a report-only subsystem cannot be repaired from here, so a warning
     # from one is information, not a fault. Router port mapping without upnpc, a
-    # swapfile that exists, BBR that is active — all amber, none actionable. An
+    # swapfile that exists — all amber, none actionable. An
     # operator reading five amber cards assumes five problems; one did, and spent
     # a day looking for damage that was not there. Those become 'info', which
     # keeps them visible and out of the fault count. Critical still stands:
@@ -4033,7 +3162,7 @@ def scan_all():
 
 
 # Subsystems whose fix() writes to the kernel — sysctl, module loading, NIC
-# queues, CPU governor. In a container none of that belongs to this machine:
+# queues. In a container none of that belongs to this machine:
 # the write either fails or reaches the host, and reporting either as a
 # successful fix is worse than not running it. Two subsystems already checked
 # is_container themselves; this puts the same rule in one place for all of them.
@@ -4042,9 +3171,8 @@ def scan_all():
 # ProcessCleanup and NatChainHealth act on this machine's own services and
 # firewall, which are real inside a container.
 KERNEL_LEVEL_SUBSYSTEMS = {
-    'ConntrackHealth', 'CpuLoadBalance', 'KernelTuning', 'NicCoalescing',
-    'NicChecksumOffload', 'RpsWatcher', 'SwapHealth', 'CpuGovernorHealth',
-    'BbrCongestion',
+    'ConntrackHealth', 'KernelTuning', 'NicCoalescing', 'NicChecksumOffload',
+    'SwapHealth',
 }
 
 
@@ -4120,7 +3248,6 @@ def fix_one(subsystem_name):
     """Fix a single subsystem by name."""
     name_map = {
         'conntrack': ConntrackHealth,
-        'cpu_balance': CpuLoadBalance,
         'service': ServiceWatchdog,
         'kernel': KernelTuning,
         'nic_coalesce': NicCoalescing,
@@ -4128,10 +3255,7 @@ def fix_one(subsystem_name):
         'firewall_backend': FirewallBackend,
         'port_reachability': PortReachability,
         'process_cleanup': ProcessCleanup,
-        'rps_watcher': RpsWatcher,
         'swap': SwapHealth,
-        'cpu_governor': CpuGovernorHealth,
-        'bbr': BbrCongestion,
     }
 
     sub = name_map.get(subsystem_name.lower())
@@ -4211,8 +3335,6 @@ def persist_all():
     Only call this AFTER --health-fix has been applied and verified working.
     Creates:
     - /etc/sysctl.d/99-mysterium-node.conf (kernel params + conntrack)
-    - /usr/local/bin/mysterium-rps-setup.sh (RPS has no sysctl equivalent)
-    - /etc/systemd/system/mysterium-rps-tuning.service (runs script on boot)
     """
     actions = []
 
@@ -4258,27 +3380,6 @@ def persist_all():
     except Exception as e:
         actions.append({'action': f'Write {SYSCTL_PERSIST_FILE}', 'success': False, 'error': str(e)})
 
-    # ===== 2 & 3. RPS boot script and service — removed in v1.4.40 =====
-    # These wrote /usr/local/bin/mysterium-rps-setup.sh and a systemd unit onto
-    # the machine. RPS spreads network interrupts across cores and only pays off
-    # at packet rates a node does not reach, and installing units is a lasting
-    # change to someone's host. The subsystem reports and gives the command;
-    # unpersist still removes what older versions installed.
-    actions.append({
-        'action': 'RPS boot script and service not installed — reports only since v1.4.40. '
-                  'Existing ones can be removed with unpersist.',
-        'success': True,
-        'skipped': True,
-    })
-
-    # ===== 4. Install auto-RPS watcher timer (handles dynamic VPN interfaces) =====
-    try:
-        watcher_result = RpsWatcher.fix()
-        for a in watcher_result.get('actions', []):
-            actions.append(a)
-    except Exception as e:
-        actions.append({'action': 'Install auto-RPS watcher', 'success': False, 'error': str(e)})
-
     return {
         'actions': actions,
         'overall_success': all(a.get('success', True) for a in actions),
@@ -4294,9 +3395,8 @@ def persist_one(subsystem_name):
     Maps each subsystem to the specific files / services it needs:
       conntrack    → sysctl.d entry for nf_conntrack_max
       kernel       → sysctl.d entries for SAFE_PARAMS
-      nic_coalesce → adds ethtool call to RPS boot script + enables service
-      cpu_balance  → RPS boot script + enables service
-      rps_watcher  → installs watcher timer (already handled by RpsWatcher.fix)
+      nic_coalesce → NIC boot script (ethtool rx-usecs) + enables its service
+      nic_csum     → adds ethtool -K rx off to that boot script
       service / firewall_backend / port_reachability / process_cleanup
                    → no persistent state needed (runtime-only checks)
     """
@@ -4370,59 +3470,24 @@ def persist_one(subsystem_name):
         else:
             actions.append({'action': 'No kernel params to persist', 'success': True})
 
-    # ── nic_coalesce / cpu_balance (RPS boot script) ─────────
-    # v1.4.60: one path for both. The helper writes the boot script and, when it
-    # is missing, the unit — from the interface and two numbers. The previous
-    # nic_coalesce branch enabled the unit before writing it.
-    elif name in ('nic_coalesce', 'cpu_balance'):
-        primary = CpuLoadBalance._get_primary_iface()
+    # ── nic_coalesce (NIC boot script) ───────────────────────
+    # v1.4.93: the script carries the NIC settings only. RPS was dropped with the
+    # CPU load balancing subsystem: it pays off at packet rates a node does not reach.
+    elif name == 'nic_coalesce':
+        primary = NicCoalescing._get_primary_iface()
         if primary:
-            cpu_count = os.cpu_count() or 1
-            all_mask = format((1 << cpu_count) - 1, 'x')
             nic_coal = NicCoalescing._get_coalesce(primary)
             rx_usecs = max(nic_coal.get('rx-usecs') or 0, NicCoalescing.TARGET_RX_USECS)
-            rps_script = f"""#!/bin/bash
-# Mysterium Node Toolkit — NIC + RPS tuning (runs at boot)
-MASK="{all_mask}"
-IFACE="{primary}"
-ethtool -C "$IFACE" rx-usecs {rx_usecs} 2>/dev/null
-for q in /sys/class/net/$IFACE/queues/rx-*/rps_cpus; do
-    echo "$MASK" > "$q" 2>/dev/null
-done
-exit 0
-"""
-            service_unit = f"""[Unit]
-Description=Mysterium Node NIC + RPS Tuning
-After=network-online.target
-Wants=network-online.target
-[Service]
-Type=oneshot
-ExecStart={RPS_SCRIPT_FILE}
-RemainAfterExit=yes
-[Install]
-WantedBy=multi-user.target
-"""
-
-            rc, _, err = _priv.run('rps-persist', primary, all_mask, rx_usecs)
+            rc, _, err = _priv.run('nic-persist', primary, rx_usecs)
             ok = rc == 0
-            label = (f'Persisted NIC coalescing (rx-usecs={rx_usecs}) + RPS → {RPS_SCRIPT_FILE}'
-                     if name == 'nic_coalesce' else f'Persisted RPS (mask={all_mask}) → {RPS_SCRIPT_FILE}')
-            actions.append({'action': label, 'success': ok, 'error': err if not ok else None})
+            actions.append({'action': f'Persisted NIC coalescing (rx-usecs={rx_usecs}) → {RPS_SCRIPT_FILE}',
+                            'success': ok, 'error': err if not ok else None})
             _daemon_reload()
             rc2, _, err2 = _systemctl('enable', RPS_SERVICE_NAME)
             actions.append({'action': f'Enabled {RPS_SERVICE_NAME}.service',
                             'success': rc2 == 0, 'error': err2 if rc2 != 0 else None})
         else:
             actions.append({'action': 'No primary interface found', 'success': False})
-
-    # ── rps_watcher ──────────────────────────────────────────
-    elif name == 'rps_watcher':
-        try:
-            result = RpsWatcher.fix()
-            for a in result.get('actions', []):
-                actions.append(a)
-        except Exception as e:
-            actions.append({'action': 'Install RPS watcher timer', 'success': False, 'error': str(e)})
 
     # ── nic_csum ─────────────────────────────────────────────────
     elif name == 'nic_csum':
@@ -4462,34 +3527,6 @@ WantedBy=multi-user.target
             'success': True,
             'skipped': True,
         })
-
-    # ── cpu_governor ──────────────────────────────────────────────
-    elif name == 'cpu_governor':
-        # v1.4.40: report only. This used to write GOVERNOR=performance and enable a
-        # service for it — every core pinned high for a workload that spends its time
-        # waiting on packets, and on a Pi that means heat and throttling.
-        actions.append({
-            'action': 'Report only — the CPU governor is yours to set. Per boot: '
-                      'sudo cpupower frequency-set -g schedutil, or GOVERNOR="schedutil" in '
-                      '/etc/default/cpufrequtils on Debian',
-            'success': True,
-            'skipped': True,
-        })
-
-    elif name == 'bbr':
-        # Persist via sysctl.d
-        ok, err = _write_sysctl_lines([
-            'net.ipv4.tcp_congestion_control = bbr',
-            'net.core.default_qdisc = fq',
-        ])
-        actions.append({'action': f'Persisted BBR + fq → {SYSCTL_PERSIST_FILE}',
-                        'success': ok, 'error': err if not ok else None})
-        # Persist module load (modules-load.d, or /etc/modules on Alpine / older systems)
-        target = ('/etc/modules-load.d/tcp_bbr.conf' if Path('/etc/modules-load.d').exists()
-                  else '/etc/modules')
-        rc, _, err = _module_persist('tcp_bbr')
-        actions.append({'action': f'Persisted tcp_bbr → {target}',
-                        'success': rc == 0, 'error': err if rc != 0 else None})
 
     # ── service / firewall / port / process — runtime checks only ─
     else:
@@ -4555,23 +3592,15 @@ def unpersist_one(subsystem_name):
     elif name == 'kernel':
         _remove_sysctl_keys(set(KernelTuning.SAFE_PARAMS.keys()))
 
-    elif name in ('nic_coalesce', 'cpu_balance'):
+    elif name == 'nic_coalesce':
         # Remove boot script + disable service
-        _labels = {RPS_SCRIPT_FILE: 'RPS boot script', RPS_SERVICE_FILE: 'RPS service'}
+        _labels = {RPS_SCRIPT_FILE: 'NIC boot script', RPS_SERVICE_FILE: 'NIC boot service'}
         for path, (rc, err) in _remove_paths([RPS_SCRIPT_FILE, RPS_SERVICE_FILE]).items():
             actions.append({'action': f'Removed {_labels[path]}', 'success': rc == 0,
                             'error': err if rc != 0 else None})
         _systemctl('disable-now', RPS_SERVICE_NAME)
         _daemon_reload()
         actions.append({'action': f'Disabled {RPS_SERVICE_NAME}.service', 'success': True})
-
-    elif name == 'rps_watcher':
-        _remove_paths([RPS_WATCHER_SCRIPT,
-                       f'/etc/systemd/system/{RPS_WATCHER_SERVICE}',
-                       f'/etc/systemd/system/{RPS_WATCHER_TIMER}'])
-        _systemctl('disable-now', RPS_WATCHER_TIMER)
-        _daemon_reload()
-        actions.append({'action': 'Removed RPS watcher timer', 'success': True})
 
     elif name == 'nic_csum':
         # Remove ethtool -K line from boot script
@@ -4607,26 +3636,6 @@ def unpersist_one(subsystem_name):
         except Exception as e:
             actions.append({'action': 'Update /etc/fstab', 'success': False, 'error': str(e)})
 
-    elif name == 'cpu_governor':
-        # Remove systemd service if present
-        _remove_paths(['/usr/local/bin/mysterium-cpu-governor.sh',
-                       '/etc/systemd/system/mysterium-cpu-governor.service'])
-        _systemctl('disable-now', 'mysterium-cpu-governor')
-        _daemon_reload()
-        # Remove cpupower/cpufrequtils config and the Alpine local.d script
-        _remove_paths(['/etc/default/cpupower', '/etc/default/cpufrequtils',
-                       '/etc/local.d/myst-governor.start'])
-        actions.append({'action': 'Removed CPU governor persistence — reverts to default on reboot',
-                        'success': True})
-
-    elif name == 'bbr':
-        _remove_sysctl_keys({'net.ipv4.tcp_congestion_control', 'net.core.default_qdisc'})
-        # tcp_bbr from modules-load.d and /etc/modules; nf_conntrack.conf as before
-        _module_unpersist('tcp_bbr')
-        _remove_paths(['/etc/modules-load.d/nf_conntrack.conf'])
-        actions.append({'action': 'Removed BBR persistence — reverts to default CC on reboot',
-                        'success': True})
-
     else:
         actions.append({'action': f'{subsystem_name}: no persistent state to remove', 'success': True})
 
@@ -4643,28 +3652,15 @@ def unpersist_all():
     actions = []
 
     for path, label in [(SYSCTL_PERSIST_FILE, 'sysctl overrides'),
-                         (RPS_SCRIPT_FILE, 'RPS script'),
-                         (RPS_SERVICE_FILE, 'RPS service'),
-                         (RPS_WATCHER_SCRIPT, 'RPS watcher script'),
-                         (f'/etc/systemd/system/{RPS_WATCHER_SERVICE}', 'RPS watcher service'),
-                         (f'/etc/systemd/system/{RPS_WATCHER_TIMER}', 'RPS watcher timer')]:
+                         (RPS_SCRIPT_FILE, 'NIC boot script'),
+                         (RPS_SERVICE_FILE, 'NIC boot service')]:
         for _p, (rc, err) in _remove_paths([path]).items():
             actions.append({'action': f'Removed {label} ({path})', 'success': rc == 0,
                             'error': err if rc != 0 else None})
 
-    # Disable service and watcher timer
-    _systemctl('disable-now', RPS_WATCHER_TIMER)
     _systemctl('disable', RPS_SERVICE_NAME)
-    _systemctl('disable-now', 'mysterium-cpu-governor')
     _daemon_reload()
     actions.append({'action': f'Disabled {RPS_SERVICE_NAME}', 'success': True})
-
-    # Remove CPU governor scripts/configs
-    _remove_paths(['/usr/local/bin/mysterium-cpu-governor.sh',
-                   '/etc/systemd/system/mysterium-cpu-governor.service',
-                   '/etc/default/cpupower', '/etc/default/cpufrequtils'])
-    _module_unpersist('tcp_bbr')
-    actions.append({'action': 'Removed CPU governor + BBR persistence files', 'success': True})
 
     # Reload sysctl defaults
     rc, _, _ = _priv.run('sysctl-reload')

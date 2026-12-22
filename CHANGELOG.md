@@ -4,6 +4,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 Releases before v1.4.0 are in [CHANGELOG-archive.md](CHANGELOG-archive.md).
 
+## v1.4.93
+
+- change: **four System Health subsystems removed, with their code:** CPU load balancing (RPS, irqbalance), the auto-RPS watcher, the CPU governor and BBR. They tuned the machine for packet rates a node does not reach, or, for BBR, only the machine's own TCP connections, not its consumers' traffic. System Health now checks fourteen subsystems. `manage_cpu_governor` in `config/setup.json` no longer does anything.
+- change: `update.sh` removes what older versions installed for them: the watcher and governor scripts and units, the BBR lines and `tcp_bbr` module file, the governor files, and the RPS part of the NIC boot script (its NIC lines stay). Nothing is changed live: active values stay until the machine restarts. A file without the toolkit's header, or one changed by hand, is left in place and named.
+- change: setup no longer installs irqbalance and cpupower; machines that have them keep them. `bin/diagnose.sh` no longer recommends or applies a performance governor, RPS or irqbalance.
+- fix: the NIC boot script no longer ends with `exit 0`, so the checksum line System Health adds after it now runs at boot.
+- fix: the advice to lower the node's log level for an SD card is shown only on a Raspberry Pi.
+- docs: README, REFERENCE and Help follow; the NIC checksum explanation no longer calls a checksum a SHA256.
+
 ## v1.4.92
 
 - security: Python packages updated to their current releases — Flask 3.1.3, requests 2.34.2, psutil 7.2.2, python-dotenv 1.2.4, cheroot 11.1.2. Python 3.10 or newer is now required; an install on an older Python keeps the packages it has, and `update.sh` says why they were not updated.

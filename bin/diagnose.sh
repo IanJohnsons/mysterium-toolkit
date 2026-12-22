@@ -64,7 +64,6 @@ CPU_TEMP=""
 SWAP_PCT=0
 NIC_HAS_ERRORS=false
 NIC_MISSING_COALESCING=false
-IRQBALANCE_RUNNING=true
 MISSING_SENSORS=false
 
 if [[ "${1:-}" == "--stress" ]]; then
@@ -493,19 +492,6 @@ if [ -n "${PRIMARY_IFACE:-}" ]; then
     fi
 fi
 
-if cmd_exists irqbalance; then
-    if pgrep -x irqbalance >/dev/null 2>&1 || pgrep irqbalance >/dev/null 2>&1; then
-        check "irqbalance" "ok" "Running"
-    else
-        warning "irqbalance installed but not running — all interrupts land on CPU0"
-        IRQBALANCE_RUNNING=false
-    fi
-else
-    warning "irqbalance not installed — all NIC interrupts handled by CPU0"
-    IRQBALANCE_RUNNING=false
-    log "  ${DIM}Install: $(_pkg irqbalance)${NC}"
-fi
-
 # ============================================================
 # 7. KERNEL DIAGNOSTICS
 # ============================================================
@@ -753,9 +739,6 @@ if [ -n "${CPU_TEMP:-}" ]; then
             _step 2 "Clean dust from heatsink, CPU fan and case fans"
             _step 3 "Reapply thermal paste — replace every 3-5 years"
             _step 4 "Add case fans or improve airflow direction"
-            _step 5 "Verify performance governor is active:"
-            _cmd  "$(_pkg linux-cpupower kernel-tools cpupower cpufrequtils)"
-            _cmd  "sudo cpupower frequency-set -g performance"
             _note "Thermal throttling reduces VPN throughput and causes session drops."
         fi
     fi
@@ -810,11 +793,7 @@ if [ "${NIC_MISSING_COALESCING:-false}" = true ]; then
     _rec "NIC INTERRUPT PROBLEM — ${PRIMARY_IFACE:-eno1} (${DRIVER:-e1000e} driver)"
     _step 1 "Enable adaptive interrupt coalescing (batches interrupts under load):"
     _cmd  "sudo ethtool -C ${PRIMARY_IFACE:-eno1} adaptive-rx on rx-usecs 250 tx-usecs 250"
-    _step 2 "Enable RPS to spread NIC processing across all CPU cores:"
-    _cmd  "CORES=\$(nproc)"
-    _cmd  "MASK=\$(python3 -c \"print(hex((1<<\$CORES)-1)[2:])\" 2>/dev/null || printf '%x' \$(( (1<<\$CORES)-1 )))"
-    _cmd  "echo \$MASK | sudo tee /sys/class/net/${PRIMARY_IFACE:-eno1}/queues/rx-0/rps_cpus"
-    _step 3 "Make persistent across reboots:"
+    _step 2 "Make persistent across reboots:"
     if command -v systemctl >/dev/null 2>&1; then
         _cmd  "sudo tee /etc/systemd/system/myst-nic-tune.service << 'EOF'"
         _cmd  "[Unit]"
@@ -854,26 +833,6 @@ if [ "${NIC_HAS_ERRORS:-false}" = true ]; then
           "with no corresponding error in myst logs."
 fi
 
-# ── 6. IRQBALANCE NOT RUNNING ─────────────────────────────────────────────────
-if [ "${IRQBALANCE_RUNNING:-true}" = false ]; then
-    _rec "IRQ BALANCE — all interrupts on one CPU core"
-    if ! command -v irqbalance >/dev/null 2>&1; then
-        _step 1 "Install irqbalance:"
-        _cmd  "$(_pkg irqbalance)"
-    fi
-    _step 2 "Enable and start irqbalance:"
-    if command -v systemctl >/dev/null 2>&1; then
-        _cmd  "sudo systemctl enable --now irqbalance"
-        _cmd  "sudo systemctl status irqbalance"
-    elif command -v rc-update >/dev/null 2>&1; then
-        _cmd  "sudo rc-service irqbalance start && sudo rc-update add irqbalance default"
-    else
-        _cmd  "sudo service irqbalance start"
-    fi
-    _note "Without irqbalance all NIC interrupts land on CPU0. Under VPN load this core" \
-          "saturates while the others idle — causing packet drops and latency spikes."
-fi
-
 # ── 7. CONNTRACK TABLE PRESSURE ───────────────────────────────────────────────
 if [ -n "${CT_MAX:-}" ] && [ "${CT_MAX:-0}" -gt 0 ] 2>/dev/null \
    && [ -n "${CT_PCT:-}" ] && [ "${CT_PCT:-0}" -gt 50 ] 2>/dev/null; then
@@ -890,26 +849,6 @@ if [ -n "${CT_MAX:-}" ] && [ "${CT_MAX:-0}" -gt 0 ] 2>/dev/null \
     _cmd  "watch -n1 'cat /proc/sys/net/netfilter/nf_conntrack_count'"
     _note "If the table reaches 100%, new connections are silently dropped." \
           "Consumers see failures; myst logs show nothing."
-fi
-
-# ── 8. CPU GOVERNOR / SCALING PROBLEM ────────────────────────────────────────
-if [ "${CPU_THROTTLED:-false}" = true ]; then
-    if [ "${TEMP_INT_S:-0}" -le 70 ] 2>/dev/null; then
-        _rec "CPU FREQUENCY SCALING — running below maximum speed"
-        _step 1 "Check current governor and frequency:"
-        _cmd  "cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"
-        _cmd  "grep 'cpu MHz' /proc/cpuinfo | sort -rn | head -4"
-        _step 2 "Install cpupower tools:"
-        _cmd  "$(_pkg linux-cpupower kernel-tools cpupower cpufrequtils)"
-        _step 3 "Set performance governor:"
-        _cmd  "sudo cpupower frequency-set -g performance"
-        _step 4 "Verify all cores are at full speed:"
-        _cmd  "grep 'cpu MHz' /proc/cpuinfo | sort -rn"
-        _step 5 "Persist on reboot:"
-        _cmd  "sudo systemctl enable --now cpupower  2>/dev/null  # if unit available"
-        _cmd  "# OR: echo 'GOVERNOR=performance' >> /etc/default/cpufrequtils"
-        _note "The powersave governor can halve your VPN throughput at idle."
-    fi
 fi
 
 # ── Nothing found ─────────────────────────────────────────────────────────────
@@ -993,16 +932,6 @@ if [[ "${1:-}" == "--fix" ]]; then
         echo ""
     }
 
-    # ── Fix 1: CPU Performance Governor ──────────────────────
-    CUR_GOV=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo "unknown")
-    CUR_MHZ=$(awk '{printf "%d", $1/1000}' /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null || echo "?")
-    MAX_MHZ=$(awk '{printf "%d", $1/1000}' /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq 2>/dev/null || echo "?")
-    offer_fix \
-        "CPU Performance Governor" \
-        "Current governor: ${CUR_GOV} (running at ${CUR_MHZ}/${MAX_MHZ} MHz)\nSwitches all ${CORES} cores to 'performance' — runs at full speed, improves VPN throughput.\nNote: reverts on reboot. To persist, add to /etc/rc.local or a systemd unit." \
-        "[ \"\$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)\" = 'performance' ]" \
-        "for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance > \"\$g\"; done && echo '${CORES} cores set to performance'"
-
     # ── Fix 2: NIC Interrupt Coalescing (e1000e only) ─────────
     if [ "${DRIVER:-}" = "e1000e" ] && cmd_exists ethtool; then
         ADAPTIVE=$(ethtool -c "$IFACE" 2>/dev/null | awk '/Adaptive RX:/{print $3}' || echo "off")
@@ -1025,18 +954,6 @@ if [[ "${1:-}" == "--fix" ]]; then
         fi
     fi
 
-    # ── Fix 4: RPS — Spread NIC load across all cores ─────────
-    RPS_FILE="/sys/class/net/${IFACE}/queues/rx-0/rps_cpus"
-    if [ -f "$RPS_FILE" ]; then
-        RPS_MASK=$(python3 -c "print(hex((1<<${CORES})-1)[2:])" 2>/dev/null || printf '%x' $(( (1 << CORES) - 1 )) 2>/dev/null || echo "f")
-        CUR_RPS=$(cat "$RPS_FILE" 2>/dev/null || echo "0")
-        offer_fix \
-            "Receive Packet Steering (RPS) — ${IFACE}" \
-            "Current rps_cpus mask: ${CUR_RPS} — target: ${RPS_MASK} (all ${CORES} cores)\ne1000e has one interrupt queue — irqbalance cannot split it.\nRPS distributes packet processing across all cores in software.\nWithout this, one core handles all incoming VPN traffic." \
-            "[ \"\$(cat ${RPS_FILE} 2>/dev/null | tr -d '\\n' | tr -d ' ')\" = '${RPS_MASK}' ]" \
-            "echo ${RPS_MASK} > ${RPS_FILE} && echo 'RPS enabled — all ${CORES} cores active on ${IFACE}'"
-    fi
-
     # ── Fix 5: Conntrack Table Size ───────────────────────────
     CT_MAX=$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null || echo "0")
     if [ "${CT_MAX:-0}" -gt 0 ] && [ "${CT_MAX:-0}" -lt 524288 ] 2>/dev/null; then
@@ -1047,32 +964,13 @@ if [[ "${1:-}" == "--fix" ]]; then
             "sysctl -w net.netfilter.nf_conntrack_max=524288 && echo 'net.netfilter.nf_conntrack_max=524288' > /etc/sysctl.d/99-myst-conntrack.conf && echo 'Applied and persisted'"
     fi
 
-    # ── Fix 6: irqbalance not running ─────────────────────────
-    if cmd_exists irqbalance; then
-        if ! pgrep -x irqbalance >/dev/null 2>&1 && ! pgrep irqbalance >/dev/null 2>&1; then
-            if cmd_exists systemctl; then
-                offer_fix \
-                    "irqbalance Service" \
-                    "irqbalance is installed but not running.\nStarts and enables it to distribute IRQs across CPU cores.\nPrevents single-core saturation under heavy NIC interrupt load." \
-                    "pgrep irqbalance >/dev/null 2>&1" \
-                    "systemctl enable --now irqbalance"
-            elif cmd_exists rc-service; then
-                offer_fix \
-                    "irqbalance Service (OpenRC)" \
-                    "irqbalance is installed but not running (OpenRC system).\nStarts it and adds to default runlevel." \
-                    "pgrep irqbalance >/dev/null 2>&1" \
-                    "rc-service irqbalance start && rc-update add irqbalance default"
-            fi
-        fi
-    fi
-
     # ── Summary ───────────────────────────────────────────────
     echo -e "${CYAN}${BOLD}═══════════════════════════════════════════════════════════${NC}"
     echo ""
     if [ "$APPLIED" -gt 0 ]; then
         echo -e "  ${GREEN}${BOLD}${APPLIED} fix(es) applied.${NC}"
         echo ""
-        echo -e "  ${YELLOW}Note: CPU governor, RPS, and coalescing revert on reboot.${NC}"
+        echo -e "  ${YELLOW}Note: coalescing and checksum changes revert on reboot.${NC}"
         echo -e "  ${DIM}  To persist them, add commands to /etc/rc.local or a systemd unit.${NC}"
         echo ""
         echo -e "  ${DIM}Run diagnostics again to verify: sudo bash bin/diagnose.sh${NC}"

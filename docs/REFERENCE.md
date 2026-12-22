@@ -59,7 +59,7 @@ There are no install types (v1.4.87). Setup looks at the node first and goes on 
 ![The dashboard after a new install](images/dashboard.png)
 
 System tools it installs when missing: `vnstat`, `ethtool`, `curl`, `iputils-ping`,
-`sqlite3`, `miniupnpc`, `irqbalance`, `conntrack`, and `lm-sensors` on hardware that
+`sqlite3`, `miniupnpc`, `conntrack`, and `lm-sensors` on hardware that
 reports temperatures.
 
 ### Three secrets
@@ -198,7 +198,7 @@ sudo docker run --cap-add NET_ADMIN --net host -d \
 - Tunnels and VPN traffic: with `--net host` the node's `myst` interfaces are created on the host, so the toolkit sees them as with a package install.
 
 **Differences with a package install:**
-- System Health subsystems (conntrack, CPU governor, kernel tuning) apply to the host, as always.
+- System Health subsystems (conntrack, kernel tuning) apply to the host, as always.
 - Node restart in the dashboard restarts the container when the toolkit's user may use Docker (member of the `docker` group); otherwise run `sudo docker restart myst`.
 - The node update button installs Mysterium's `.deb` package and does not apply to a Docker node. Update with `sudo docker pull mysteriumnetwork/myst:latest`, then remove and recreate the container with the command above; the `myst-data` volume keeps the identity.
 
@@ -235,16 +235,14 @@ Offered during setup when the node runs on the same machine (not in a container)
 | `net.core.wmem_max` | 134217728 | 128 MB send buffer |
 | `net.ipv4.tcp_rmem` | 4096 87380 134217728 | TCP receive buffer range |
 | `net.ipv4.tcp_wmem` | 4096 65536 134217728 | TCP send buffer range |
-| `net.ipv4.tcp_congestion_control` | bbr | BBR congestion control |
-| `net.core.default_qdisc` | fq | Fair queuing — required for BBR |
 | `net.netfilter.nf_conntrack_max` | 524288 | Connection tracking capacity |
 | `vm.swappiness` | 60 | Balanced swap usage |
 
-`tcp_bbr` loaded at boot via `/etc/modules-load.d/tcp_bbr.conf`.
+BBR (`tcp_congestion_control`, `default_qdisc`, `tcp_bbr`) is no longer set since v1.4.93: it changes only the machine's own TCP connections, not the traffic of a node's consumers. `update.sh` removes the lines and the module file an older version wrote; the active values stay until the next reboot.
 
 ### VPS / virtual machine detection
 
-Detected via `systemd-detect-virt` and `hypervisor` flag in `/proc/cpuinfo`. On a VPS: CPU governor and IRQ tuning are skipped — these require bare-metal CPU frequency scaling access. All network tuning applies on both bare metal and VPS.
+Detected via `systemd-detect-virt` and `hypervisor` flag in `/proc/cpuinfo`. All network tuning applies on both bare metal and VPS.
 
 Apply later in the dashboard: System Health → Fix All.
 

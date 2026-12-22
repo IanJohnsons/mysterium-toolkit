@@ -644,6 +644,85 @@ fi
 chmod +x "$TOOLKIT_DIR"/bin/*.sh 2>/dev/null || true
 chmod +x "$TOOLKIT_DIR"/*.sh 2>/dev/null || true
 
+# ── v1.4.93: remove the host tuning the toolkit no longer has ──────────────
+# The CPU governor, CPU load balancing (RPS, irqbalance), the auto-RPS watcher and
+# BBR left the toolkit. What older versions wrote for them is removed here: their
+# own scripts and units, and the lines and files they persisted. Nothing is
+# changed live — no sysctl, no governor, no node restart. Active values stay
+# until the machine restarts; then the system's defaults apply. A file without
+# the toolkit's header, or one that was changed by hand, stays where it is.
+# irqbalance and cpupower stay installed: they are ordinary packages.
+_tk_retired_tuning() {
+    command -v systemctl >/dev/null 2>&1 || return 0
+    { [ "$(id -u)" -eq 0 ] || $SUDO -n true 2>/dev/null; } || return 0
+    local done_list="" kept_list="" u f changed=0
+
+    for u in mysterium-rps-watcher.timer mysterium-rps-watcher.service mysterium-cpu-governor.service; do
+        if [ -f "/etc/systemd/system/$u" ]; then
+            $SUDO systemctl disable --now "$u" >/dev/null 2>&1 || true
+            $SUDO rm -f "/etc/systemd/system/$u" && done_list="$done_list $u" && changed=1
+        fi
+    done
+    for f in /usr/local/bin/mysterium-rps-watcher.sh /usr/local/bin/mysterium-cpu-governor.sh; do
+        [ -f "$f" ] && $SUDO rm -f "$f" && done_list="$done_list $f"
+    done
+
+    # Governor files from before v1.4.40 had no header: only the exact content.
+    _tk_rm_exact() {
+        [ -f "$1" ] || return 0
+        if [ "$(cat "$1" 2>/dev/null)" = "$2" ]; then
+            $SUDO rm -f "$1" && done_list="$done_list $1"
+        else
+            kept_list="$kept_list $1"
+        fi
+    }
+    _tk_rm_exact /etc/default/cpupower 'GOVERNOR=performance'
+    _tk_rm_exact /etc/default/cpufrequtils 'GOVERNOR="performance"'
+    _tk_rm_exact /etc/local.d/myst-governor.start '#!/bin/sh
+for g in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance > "$g" 2>/dev/null; done'
+
+    # BBR: the two lines in the toolkit's own sysctl file, and tcp_bbr at boot.
+    local sc=/etc/sysctl.d/99-mysterium-node.conf
+    if [ -f "$sc" ] && head -3 "$sc" | grep -q 'Mysterium Node Toolkit' \
+       && grep -qE '^[[:space:]]*net\.(ipv4\.tcp_congestion_control|core\.default_qdisc)[[:space:]]*=' "$sc"; then
+        $SUDO sed -i -E '/^[[:space:]]*net\.(ipv4\.tcp_congestion_control|core\.default_qdisc)[[:space:]]*=/d' "$sc" \
+            && done_list="$done_list BBR-lines-in-$sc"
+        if [ "$(cat /etc/modules-load.d/tcp_bbr.conf 2>/dev/null)" = "tcp_bbr" ]; then
+            $SUDO rm -f /etc/modules-load.d/tcp_bbr.conf && done_list="$done_list /etc/modules-load.d/tcp_bbr.conf"
+        fi
+        if [ -f /etc/modules ] && grep -qx 'tcp_bbr' /etc/modules; then
+            $SUDO sed -i '/^tcp_bbr$/d' /etc/modules && done_list="$done_list tcp_bbr-in-/etc/modules"
+        fi
+    fi
+
+    # The NIC boot script keeps its ethtool lines; the RPS part goes.
+    local bs=/usr/local/bin/mysterium-rps-setup.sh
+    if [ -f "$bs" ] && head -3 "$bs" | grep -q 'Mysterium Node Toolkit' && grep -q 'rps_cpus' "$bs"; then
+        local iface eth
+        iface=$(sed -n 's/^IFACE="\([A-Za-z0-9_.:-]*\)".*/\1/p' "$bs" | head -1)
+        eth=$(grep -E '^[[:space:]]*ethtool -[CK] ' "$bs" | sed -e 's/^[[:space:]]*//' -e "s/\\\$IFACE/$iface/g")
+        if [ -n "$eth" ]; then
+            printf '%s\n' '#!/bin/bash' '# Mysterium Node Toolkit — NIC tuning (runs at boot)' "$eth" \
+                | $SUDO tee "$bs.new" >/dev/null && $SUDO chmod 755 "$bs.new" && $SUDO mv -f "$bs.new" "$bs" \
+                && done_list="$done_list RPS-lines-in-$bs"
+        else
+            $SUDO systemctl disable mysterium-rps-tuning.service >/dev/null 2>&1 || true
+            $SUDO rm -f "$bs" /etc/systemd/system/mysterium-rps-tuning.service \
+                && done_list="$done_list $bs mysterium-rps-tuning.service" && changed=1
+        fi
+    fi
+
+    [ "$changed" = 1 ] && $SUDO systemctl daemon-reload >/dev/null 2>&1
+    # Silent when there was nothing to remove: this runs on every update.
+    if [ -n "$done_list" ]; then
+        echo -e "  Removed toolkit tuning no longer used (active values stay until the next reboot):"
+        echo -e "  ${DIM}  ${done_list# }${NC}"
+        [ -n "$kept_list" ] && echo -e "  ${DIM}  Left in place, changed since the toolkit wrote it:${kept_list}${NC}"
+    fi
+    return 0
+}
+_tk_retired_tuning
+
 # ── System pieces: unit, helper, sudoers, auto-update timer (v1.4.87) ──────
 # One definition for setup.sh, update.sh and start.sh, in bin/system_units.sh.
 # Sourced here, after the pull, so this run uses the version it just fetched.

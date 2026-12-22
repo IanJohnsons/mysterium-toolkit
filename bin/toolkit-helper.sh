@@ -52,7 +52,6 @@ SYSCTL_PERSIST_FILE=/etc/sysctl.d/99-mysterium-node.conf
 RPS_SCRIPT_FILE=/usr/local/bin/mysterium-rps-setup.sh
 RPS_SERVICE_NAME=mysterium-rps-tuning
 RPS_SERVICE_FILE=/etc/systemd/system/mysterium-rps-tuning.service
-GOVERNORS=(performance powersave ondemand conservative schedutil userspace)
 
 # Keys the toolkit tunes or has ever persisted. Values: one to three numbers,
 # except the two named settings below.
@@ -61,14 +60,12 @@ SYSCTL_KEYS=(
     net.core.wmem_default net.core.netdev_max_backlog net.core.somaxconn
     net.ipv4.tcp_max_syn_backlog net.ipv4.tcp_tw_reuse net.ipv4.tcp_slow_start_after_idle
     net.ipv4.udp_rmem_min net.ipv4.udp_wmem_min net.netfilter.nf_conntrack_max
-    net.ipv4.tcp_congestion_control net.core.default_qdisc vm.swappiness
+    vm.swappiness
     net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.ipv4.udp_mem
 )
 valid_sysctl() {   # key value
     in_list "$1" "${SYSCTL_KEYS[@]}" || return 1
     case "$1" in
-        net.ipv4.tcp_congestion_control) in_list "$2" bbr cubic reno ;;
-        net.core.default_qdisc)          in_list "$2" fq fq_codel pfifo_fast cake ;;
         *) [[ "$2" =~ ^[0-9]{1,12}([[:space:]]+[0-9]{1,12}){0,2}$ ]] ;;
     esac
 }
@@ -161,18 +158,6 @@ sys-write)                               # PATH VALUE
     p="$1"; v="$2"
     case "$p" in
         /sys/module/nf_conntrack/parameters/hashsize) is_uint "$v" || refuse "value: $v" ;;
-        /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor)
-            [[ "$p" =~ ^/sys/devices/system/cpu/cpu[0-9]{1,4}/cpufreq/scaling_governor$ ]] || refuse "path: $p"
-            in_list "$v" "${GOVERNORS[@]}" || refuse "governor: $v" ;;
-        /sys/class/net/*/queues/rx-*/rps_cpus|/sys/class/net/*/queues/rx-*/rps_flow_cnt)
-            [[ "$p" =~ ^/sys/class/net/([^/]+)/queues/rx-[0-9]{1,4}/(rps_cpus|rps_flow_cnt)$ ]] || refuse "path: $p"
-            dev="${BASH_REMATCH[1]}" leaf="${BASH_REMATCH[2]}"   # is_iface resets BASH_REMATCH
-            is_iface "$dev" || refuse "interface: $dev"
-            if [ "$leaf" = rps_cpus ]; then
-                [[ "$v" =~ ^[0-9a-fA-F,]{1,64}$ ]] || refuse "mask: $v"
-            else
-                is_uint "$v" || refuse "value: $v"
-            fi ;;
         *) refuse "path not allowed: $p" ;;
     esac
     [ -e "$p" ] || refuse "no such file: $p"
@@ -180,11 +165,11 @@ sys-write)                               # PATH VALUE
 
 # ── Modules ──────────────────────────────────────────────────────────────────
 modprobe)                                # MODULE
-    [ $# -eq 1 ] && in_list "$1" tcp_bbr nf_conntrack || refuse "module not allowed: ${1:-}"
+    [ $# -eq 1 ] && in_list "$1" nf_conntrack || refuse "module not allowed: ${1:-}"
     modprobe -- "$1"; done_rc $? ;;
 
 module-persist)                          # MODULE — load at boot
-    [ $# -eq 1 ] && in_list "$1" tcp_bbr nf_conntrack || refuse "module not allowed: ${1:-}"
+    [ $# -eq 1 ] && in_list "$1" nf_conntrack || refuse "module not allowed: ${1:-}"
     if [ -d /etc/modules-load.d ]; then
         printf '%s\n' "$1" | atomic_write "/etc/modules-load.d/$1.conf" 0644; done_rc $?
     fi
@@ -192,7 +177,7 @@ module-persist)                          # MODULE — load at boot
     printf '%s\n' "$1" >> /etc/modules; done_rc $? ;;
 
 module-unpersist)                        # MODULE
-    [ $# -eq 1 ] && in_list "$1" tcp_bbr nf_conntrack || refuse "module not allowed: ${1:-}"
+    [ $# -eq 1 ] && in_list "$1" nf_conntrack || refuse "module not allowed: ${1:-}"
     rm -f "/etc/modules-load.d/$1.conf"
     if [ -f /etc/modules ] && grep -qx "$1" /etc/modules; then
         grep -vx "$1" /etc/modules | atomic_write /etc/modules 0644; done_rc $?
@@ -218,32 +203,26 @@ ethtool-rxcsum)                          # IFACE on|off
     [ $# -eq 2 ] && is_iface "$1" && in_list "$2" on off || refuse "usage: ethtool-rxcsum IFACE on|off"
     ethtool -K "$1" rx "$2"; done_rc $? ;;
 
-governor-set)                            # GOVERNOR
-    [ $# -eq 1 ] && in_list "$1" "${GOVERNORS[@]}" || refuse "governor not allowed: ${1:-}"
-    cpupower frequency-set -g "$1" >/dev/null; done_rc $? ;;
-
-# Boot script for NIC coalescing + RPS, as persist_one has written it since
-# before v1.4.40. Built here; only the interface and two numbers come in.
-rps-persist)                             # IFACE MASK RX_USECS
-    [ $# -eq 3 ] || refuse "usage: rps-persist IFACE MASK RX_USECS"
+# Boot script for NIC coalescing (v1.4.93: without RPS). Built here; only the
+# interface and one number come in. No "exit 0" at the end: rps-csum-persist
+# appends its line after the last one, and it has to run.
+nic-persist)                             # IFACE RX_USECS
+    [ $# -eq 2 ] || refuse "usage: nic-persist IFACE RX_USECS"
     is_iface "$1" || refuse "interface: $1"
-    [[ "$2" =~ ^[0-9a-fA-F]{1,64}$ ]] || refuse "mask: $2"
-    is_uint "$3" && [ "$3" -le 100000 ] || refuse "rx-usecs: $3"
-    printf '%s\n' \
-        '#!/bin/bash' \
-        '# Mysterium Node Toolkit — NIC + RPS tuning (runs at boot)' \
-        "MASK=\"$2\"" \
-        "IFACE=\"$1\"" \
-        "ethtool -C \"\$IFACE\" rx-usecs $3 2>/dev/null" \
-        'for q in /sys/class/net/$IFACE/queues/rx-*/rps_cpus; do' \
-        '    echo "$MASK" > "$q" 2>/dev/null' \
-        'done' \
-        'exit 0' | atomic_write "$RPS_SCRIPT_FILE" 0755 || done_rc 1
+    is_uint "$2" && [ "$2" -le 100000 ] || refuse "rx-usecs: $2"
+    {
+        printf '%s\n' \
+            '#!/bin/bash' \
+            '# Mysterium Node Toolkit — NIC tuning (runs at boot)' \
+            "ethtool -C \"$1\" rx-usecs $2 2>/dev/null"
+        # Keep the rx checksum line nic_csum may have added before.
+        [ -f "$RPS_SCRIPT_FILE" ] && grep -E '^ethtool -K .* rx off' "$RPS_SCRIPT_FILE" || true
+    } | atomic_write "$RPS_SCRIPT_FILE" 0755 || done_rc 1
     chmod 755 "$RPS_SCRIPT_FILE"
     if [ ! -f "$RPS_SERVICE_FILE" ]; then
         printf '%s\n' \
             '[Unit]' \
-            'Description=Mysterium Node NIC + RPS Tuning' \
+            'Description=Mysterium Node NIC Tuning' \
             'After=network-online.target' \
             'Wants=network-online.target' \
             '[Service]' \
@@ -275,14 +254,7 @@ remove)                                  # PATH — only files the toolkit write
     [ $# -eq 1 ] || refuse "usage: remove PATH"
     case "$1" in
         "$SYSCTL_PERSIST_FILE"|"$RPS_SCRIPT_FILE"|"$RPS_SERVICE_FILE"|\
-        /usr/local/bin/mysterium-rps-watcher.sh|\
-        /etc/systemd/system/mysterium-rps-watcher.service|\
-        /etc/systemd/system/mysterium-rps-watcher.timer|\
-        /usr/local/bin/mysterium-cpu-governor.sh|\
-        /etc/systemd/system/mysterium-cpu-governor.service|\
-        /etc/default/cpupower|/etc/default/cpufrequtils|\
-        /etc/local.d/myst-governor.start|\
-        /etc/modules-load.d/tcp_bbr.conf|/etc/modules-load.d/nf_conntrack.conf) ;;
+        /etc/modules-load.d/nf_conntrack.conf) ;;
         /etc/fail2ban/jail.d/mysterium-toolkit.conf)
             # Pre-v1.4.18 jail file: only when it still carries the toolkit header.
             [ -f "$1" ] && ! head -c 200 "$1" | grep -q 'Mysterium Toolkit — managed jail file' \
@@ -300,8 +272,8 @@ fstab-drop-swapfile)                     # remove the /swapfile line, leave swap
 systemctl)                               # ACTION UNIT
     [ $# -eq 2 ] || refuse "usage: systemctl ACTION UNIT"
     unit="${2%.service}"
-    in_list "$unit" mysterium-node irqbalance fail2ban mysterium-toolkit-update.timer \
-        "$RPS_SERVICE_NAME" mysterium-rps-watcher.timer mysterium-cpu-governor \
+    in_list "$unit" mysterium-node fail2ban mysterium-toolkit-update.timer \
+        "$RPS_SERVICE_NAME" \
         || refuse "unit not allowed: $2"
     case "$1" in
         start|stop|restart|enable|disable) systemctl "$1" "$unit" ;;
@@ -326,7 +298,7 @@ update-start)                            # v1.4.89: the dashboard's Update butto
 
 # ── Packages ─────────────────────────────────────────────────────────────────
 pkg-install)                             # NAME
-    [ $# -eq 1 ] && in_list "$1" irqbalance ethtool conntrack conntrack-tools fail2ban \
+    [ $# -eq 1 ] && in_list "$1" ethtool conntrack conntrack-tools fail2ban \
         || refuse "package not allowed: ${1:-}"
     if   command -v apt-get >/dev/null; then DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$1"
     elif command -v dnf     >/dev/null; then dnf install -y "$1"

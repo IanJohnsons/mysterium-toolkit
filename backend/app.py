@@ -7912,24 +7912,17 @@ class MetricsCollector:
                 except Exception as _log_e:
                     logger.warning(f"Integrity log skipped: {_log_e}")
 
-                # Conntrack scales with the tunnel count; the CPU governor is only
-                # touched when the operator asked for it. v1.4.41: this loop wrote
-                # scaling_governor on every slow tier round, so the toolkit was
-                # re-clocking someone's whole machine — every workload on it, not
-                # just the node — without anyone pressing anything. That is the same
-                # objection that made four subsystems report-only in v1.4.40, and it
-                # applies harder to something that runs by itself. Off unless
-                # manage_cpu_governor is true in config/setup.json.
+                # Conntrack scales with the tunnel count. v1.4.93: the CPU governor
+                # is no longer adjusted here: its opt-in setting went with the CPU
+                # governor subsystem.
                 try:
                     if system_health:
                         _active = fast.get('live_connections', {}).get('active', 0) or 0
                         _tunnels = fast.get('live_connections', {}).get('peers', [])
                         _tunnel_count = len(_tunnels) if isinstance(_tunnels, list) else int(_active)
-                        if setup_config.get('manage_cpu_governor', False):
-                            system_health.CpuGovernorHealth.adjust_for_sessions(int(_active))
                         system_health.ConntrackHealth.fix(tunnel_count=int(_tunnel_count))
-                except Exception as _gov_e:
-                    logger.debug(f'Governor/conntrack adjust error: {_gov_e}')
+                except Exception as _ct_e:
+                    logger.debug(f'Conntrack adjust error: {_ct_e}')
 
                 logger.debug("Slow tier refreshed (earnings/health/quality)")
             except Exception as e:
@@ -13960,8 +13953,8 @@ def get_system_health():
     # When the toolkit detects a Docker host (Docker daemon reachable), add a context note
     # so users know kernel tuning applies to the host, not the Mysterium container.
     if RUNTIME_ENV.get('type') == 'docker_host':
-        health['docker_note'] = ('Mysterium node runs in Docker. Kernel tuning, conntrack and '
-                                 'CPU governor results reflect the host system, not the container.')
+        health['docker_note'] = ('Mysterium node runs in Docker. Kernel tuning and conntrack '
+                                 'results reflect the host system, not the container.')
     return jsonify(health), 200
 
 
@@ -15247,13 +15240,19 @@ def _node_config_health_locked():
             jtxt = ((f' Journal on disk: {jb / 1024**3:.1f} GB.' if jb >= 1024**3
                      else f' Journal on disk: {jb / 1024**2:.0f} MB.') if jb else '')
             if level in ('trace', 'debug'):
+                # v1.4.93: the SD-card advice only where there is an SD card.
+                try:
+                    _on_pi = PI_MODE or 'raspberry' in Path('/proc/device-tree/model').read_text().lower()
+                except Exception:
+                    _on_pi = PI_MODE
+                _sd = (' On an SD card, --log-level=info in DAEMON_OPTS of '
+                       '/etc/default/mysterium-node writes far less and keeps every warning '
+                       'and error; it takes effect at the next node start.' if _on_pi else '')
                 sub['checks'].append({
                     'name': 'Node log level', 'status': 'info',
                     'detail': (f'{level} ({source}).{jtxt} Debug is the most detailed level '
-                               f'and fills the journal fastest; on an SD card, --log-level=info in '
-                               f'DAEMON_OPTS of /etc/default/mysterium-node writes far less and '
-                               f'keeps every warning and error. It takes effect at the next node '
-                               f'start; the toolkit does not change it.')})
+                               f'and fills the journal fastest.{_sd} '
+                               f'The toolkit does not change it.')})
                 statuses.append('info')
             else:
                 sub['checks'].append({'name': 'Node log level', 'status': 'ok',
