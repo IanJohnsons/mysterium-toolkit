@@ -4996,7 +4996,10 @@ class MetricsCollector:
             logger.warning(f"Error fetching node status: {e}")
 
         node_status['connected'] = False
-        return {'status': 'offline', 'uptime': '0s', 'version': 'unknown', 'error': node_status['error']}
+        # Stopped on purpose or down by itself: the dashboard shows Stopped for the
+        # first. Only asked when TequilAPI does not answer, and only of this machine.
+        return {'status': 'offline', 'uptime': '0s', 'version': 'unknown', 'error': node_status['error'],
+                'service_state': _node_service_state() if NODE_API_URLS else ''}
 
     @staticmethod
     def _wei_to_myst(wei_value):
@@ -8626,6 +8629,7 @@ def _collect_single_node(node_entry, detail=True):
                 result.update({
                     'peer_mode':    True,
                     'status':       ns.get('status', 'unknown'),
+                    'service_state': ns.get('service_state', ''),
                     'uptime':       ns.get('uptime', '0s'),
                     'version':      ns.get('version', APP_VERSION),
                     'earnings':     earnings,
@@ -8686,6 +8690,8 @@ def _collect_single_node(node_entry, detail=True):
                     'detail':           not data.get('summary', False),
                     'peer_mode':        True,
                     'status':           ns.get('status', 'unknown'),
+                    # Peers before v1.4.95 do not send it; their stopped node shows Offline.
+                    'service_state':    ns.get('service_state', ''),
                     'uptime':           ns.get('uptime', '0s'),
                     'version':          data.get('version', 'unknown'),
                     # Peers older than v1.4.29 do not send this; those nodes fall
@@ -8911,7 +8917,8 @@ def _fleet_nodes_for_ui(nodes):
     fleet view. The node view gets its data from the node through the proxy, and
     /fleet still returns the full records."""
     keep = ('id', 'label', 'status', 'uptime', 'version', 'nat', 'toolkit_url', 'peer_mode',
-            'toolkit_version', 'toolkit_update', 'error', 'wallet', 'identity', 'ip')
+            'toolkit_version', 'toolkit_update', 'error', 'wallet', 'identity', 'ip',
+            'service_state')
     out = []
     for n in nodes:
         e, s, q = n.get('earnings') or {}, n.get('sessions') or {}, n.get('node_quality') or {}
@@ -8988,6 +8995,7 @@ def _build_fleet_aggregate():
             'toolkit_url': n.get('toolkit_url'),
             'peer_mode':   n.get('peer_mode', False),
             'status':      n.get('status'),
+            'service_state': n.get('service_state', ''),
             'uptime':      n.get('uptime'),
             'version':     n.get('version'),
             # The toolkit release on that node, so the UI can tell which of them
@@ -12248,6 +12256,9 @@ def fleet_node_proxy(node_id, endpoint):
         'system-health/unpersist', 'system-health/scan',
         'earnings/chart', 'settle/history',
         'node/restart', 'node/settle', 'node/test',
+        # v1.4.95: start works while the node is down — it goes to the remote
+        # toolkit, which starts the node through systemd or Docker on its machine.
+        'node/start', 'node/stop',
         'node/config/current', 'node/config/set', 'node/config/reset',
         'node/config/restore-default',
         'firewall', 'firewall/cleanup',
@@ -14131,6 +14142,200 @@ def _node_answers(timeout=3):
         except Exception:
             continue
     return False
+
+
+def _port_listening(port=4050):
+    """True when anything listens on the port, whoever owns it."""
+    try:
+        return any(c.laddr and c.laddr.port == port and c.status == 'LISTEN'
+                   for c in psutil.net_connections(kind='tcp'))
+    except Exception:
+        return False
+
+
+def _node_docker_containers(running_only):
+    """Names of Docker containers that run a Mysterium node: the usual names
+    first, then any container whose image is a myst image. [] without Docker."""
+    try:
+        r = subprocess.run(['docker', 'ps', '--format', '{{.Names}} {{.Image}} {{.State}}']
+                           + ([] if running_only else ['-a']),
+                           capture_output=True, timeout=10, text=True)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return []
+    if r.returncode != 0:
+        return []
+    named, by_image = [], []
+    for line in r.stdout.strip().splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        if parts[0] in ('myst', 'mysterium', 'mysterium-node', 'myst-node'):
+            named.append(parts[0])
+        elif 'myst' in parts[1].lower():
+            by_image.append(parts[0])
+    return named + by_image
+
+
+def _node_service_state():
+    """'stopped' when the node's systemd unit or Docker container exists and is
+    not running and nothing listens on its TequilAPI port; 'running' when it runs; '' when it
+    cannot tell (no unit, no container) or the node is failing rather than stopped.
+
+    A stopped node and a broken one both stop answering TequilAPI. Only a node
+    that was stopped on purpose shows as Stopped; a unit that failed or is in
+    systemd's restart loop stays Offline, because that needs looking at.
+    """
+    ports = set()
+    for url in NODE_API_URLS:
+        try:
+            ports.add(int(url.rsplit(':', 1)[1].split('/')[0]))
+        except (IndexError, ValueError):
+            ports.add(4050)
+    if any(_port_listening(p) for p in (ports or {4050})):
+        return 'running'
+    try:
+        r = subprocess.run(['systemctl', 'show', '-p', 'LoadState', '-p', 'ActiveState',
+                            'mysterium-node'], capture_output=True, timeout=5, text=True)
+        props = dict(l.split('=', 1) for l in r.stdout.splitlines() if '=' in l)
+        if props.get('LoadState') == 'loaded':
+            state = props.get('ActiveState', '')
+            if state == 'inactive':
+                return 'stopped'
+            if state == 'active':
+                return 'running'
+            return ''
+    except Exception:
+        pass
+    try:
+        r = subprocess.run(['docker', 'ps', '-a', '--format', '{{.Names}} {{.Image}} {{.State}}'],
+                           capture_output=True, timeout=10, text=True)
+        if r.returncode == 0:
+            for line in r.stdout.strip().splitlines():
+                parts = line.split()
+                if len(parts) >= 3 and (parts[0] in ('myst', 'mysterium', 'mysterium-node', 'myst-node')
+                                        or 'myst' in parts[1].lower()):
+                    if parts[2] == 'running':
+                        return 'running'
+                    if parts[2] in ('exited', 'created'):
+                        return 'stopped'
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        pass
+    return ''
+
+
+def _refused_foreign_node():
+    """The 409 answer when port 4050 is held by a node systemd did not start."""
+    _pid, _cmd, _owned = _node_port_holder()
+    if _pid and not _owned and 'myst' in _cmd:
+        return jsonify({
+            'success': False,
+            'error': 'refused',
+            'message': (f'A Mysterium node (PID {_pid}) is listening on 4050 and systemd did '
+                        f'not start it, so the service cannot stop or start it.'),
+            'holder_pid': _pid,
+            'holder_cmd': _cmd[:200],
+            'remedy': ('Stop that process yourself, or run the node under systemd only: '
+                       'sudo systemctl stop mysterium-node; kill the manual process; '
+                       'sudo systemctl start mysterium-node'),
+        }), 409
+    return None
+
+
+@app.route('/node/stop', methods=['POST'])
+@require_auth
+def stop_node():
+    """Stop the Mysterium node: systemd (through the helper), then Docker.
+
+    Only stops it. Whether the node starts again at boot is left as the install
+    set it; the toolkit does not enable or disable the unit.
+    """
+    try:
+        refused = _refused_foreign_node()
+        if refused:
+            return refused
+        method = None
+        _rc, _, _ = _priv.run('systemctl', 'stop', 'mysterium-node', timeout=60)
+        if _rc == 0:
+            method = 'systemctl'
+        else:
+            for name in _node_docker_containers(running_only=True):
+                r = subprocess.run(['docker', 'stop', name], capture_output=True,
+                                   timeout=90, text=True)
+                if r.returncode == 0:
+                    method = f'docker ({name})'
+                    break
+        if not method:
+            return jsonify({
+                'success': False,
+                'error': 'no_method',
+                'message': ('Could not stop the node: no systemd unit or Docker container '
+                            'the toolkit may control. Run ./update.sh on this machine '
+                            'to install the toolkit helper, or stop it by hand: '
+                            'sudo systemctl stop mysterium-node | docker stop myst'),
+            }), 500
+        _invalidate_metric_cache()
+        for _ in range(10):              # up to ~20 s
+            if not _node_answers(timeout=2):
+                return jsonify({'success': True, 'method': method,
+                                'message': f'Node stopped ({method}).'}), 200
+            time.sleep(2)
+        return jsonify({'success': False, 'method': method, 'error': 'still_answering',
+                        'message': (f'The stop was accepted ({method}) but the node still '
+                                    'answers after 20 seconds. Check: journalctl -u mysterium-node -n 30')}), 200
+    except Exception as e:
+        logger.error(f"Node stop error: {e}")
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+
+@app.route('/node/start', methods=['POST'])
+@require_auth
+def start_node():
+    """Start the Mysterium node: systemd (through the helper), then Docker.
+
+    Works while the node is down: it goes to systemd or Docker on this machine,
+    never to the node's own API.
+    """
+    try:
+        if _node_answers(timeout=2):
+            return jsonify({'success': True, 'method': 'none',
+                            'message': 'The node is already running.'}), 200
+        refused = _refused_foreign_node()
+        if refused:
+            return refused
+        method = None
+        _rc, _, _ = _priv.run('systemctl', 'start', 'mysterium-node', timeout=60)
+        if _rc == 0:
+            method = 'systemctl'
+        else:
+            for name in _node_docker_containers(running_only=False):
+                r = subprocess.run(['docker', 'start', name], capture_output=True,
+                                   timeout=90, text=True)
+                if r.returncode == 0:
+                    method = f'docker ({name})'
+                    break
+        if not method:
+            return jsonify({
+                'success': False,
+                'error': 'no_method',
+                'message': ('Could not start the node: no systemd unit or Docker container '
+                            'the toolkit may control. Run ./update.sh on this machine '
+                            'to install the toolkit helper, or start it by hand: '
+                            'sudo systemctl start mysterium-node | docker start myst'),
+            }), 500
+        _invalidate_metric_cache()
+        # systemctl returns once systemd accepts the job; only TequilAPI answering
+        # means the node runs (see restart_node).
+        for _ in range(12):              # up to ~30 s
+            time.sleep(2.5)
+            if _node_answers():
+                return jsonify({'success': True, 'method': method,
+                                'message': f'Node started ({method}).'}), 200
+        return jsonify({'success': False, 'method': method, 'error': 'no_response',
+                        'message': (f'The start was accepted ({method}) but the node did not '
+                                    'answer within 30 seconds. Check: journalctl -u mysterium-node -n 30')}), 200
+    except Exception as e:
+        logger.error(f"Node start error: {e}")
+        return jsonify({'success': False, 'error': str(e)}), 500
 
 
 @app.route('/node/restart', methods=['POST'])

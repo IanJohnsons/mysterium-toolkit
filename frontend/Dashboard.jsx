@@ -1492,6 +1492,7 @@ const MysteriumDashboard = () => {
   const [nodeUpdateInfo, setNodeUpdateInfo] = useState(null);
   const [nodeUpdateStates, setNodeUpdateStates] = useState({}); // {nodeId: 'idle'|'updating'|'done'|'error'}
   const [nodeUpdateErrors, setNodeUpdateErrors] = useState({}); // v1.4.89: {nodeId: why the update did not start}
+  const [fleetNodeAction, setFleetNodeAction] = useState({}); // v1.4.95: {nodeId: text of the last Start/Stop}
   // v1.4.42: what the fleet update button actually did, per node. Declared here
   // rather than inside the fleet branch — a const in that branch is invisible to
   // the node dashboard JSX below it, which is how toggleAutoUpdate broke once.
@@ -1919,6 +1920,7 @@ const MysteriumDashboard = () => {
         const data = nodeId ? {
           nodeStatus: {
             status:    raw.status || 'unknown',
+            service_state: raw.service_state || '',
             version:   raw.version || '',
             uptime:    raw.uptime || '',
             nat_type:  raw.nat || '',
@@ -3292,7 +3294,7 @@ const MysteriumDashboard = () => {
                       </div>
                       <span className={`text-[10px] px-2 py-0.5 rounded-full font-medium ${
                         isOn ? 'bg-emerald-500/20 text-emerald-300' : 'bg-red-500/20 text-red-300'
-                      }`}>{isOn ? 'Online' : 'Offline'}</span>
+                      }`}>{isOn ? 'Online' : n.service_state === 'stopped' ? 'Stopped' : 'Offline'}</span>
                     </div>
                     <div className="space-y-1.5 text-xs">
                       {shortW && <div className="font-mono text-cyan-400/80">{shortW}</div>}
@@ -3378,6 +3380,30 @@ const MysteriumDashboard = () => {
                         })()}
                       </div>
                       {n.error && <div className="text-red-400/80 text-[10px]">⚠ {n.error}</div>}
+                      {/* v1.4.95: start or stop the node on that machine. Start goes to
+                          that machine's toolkit, so it works while the node is down. */}
+                      <div className="mt-1 flex items-center gap-2" onClick={e => e.stopPropagation()}>
+                        <button
+                          disabled={!!fleetNodeAction[n.id] && fleetNodeAction[n.id].endsWith('…')}
+                          onClick={async () => {
+                            const action = isOn ? 'stop' : 'start';
+                            if (action === 'stop' && !confirm('Stop the Mysterium node on ' + (n.label || n.id) + '? All active sessions end and it earns nothing until it is started again.')) return;
+                            setFleetNodeAction(s => ({ ...s, [n.id]: action === 'stop' ? 'stopping…' : 'starting…' }));
+                            try {
+                              const url = `${backendUrlRef.current}/fleet/node/${encodeURIComponent(n.id)}/proxy/node/${action}`;
+                              const r = await fetch(url, { method: 'POST', headers: authHeaderRef.current || {} });
+                              const d = await r.json();
+                              setFleetNodeAction(s => ({ ...s, [n.id]: (d.success ? '✓ ' : '✗ ') + (d.message || d.error || ('HTTP ' + r.status)) }));
+                            } catch (e) {
+                              setFleetNodeAction(s => ({ ...s, [n.id]: '✗ ' + e.message }));
+                            }
+                            setTimeout(fetchMetrics, 50);
+                            setTimeout(() => setFleetNodeAction(s => { const c = { ...s }; delete c[n.id]; return c; }), 30000);
+                          }}
+                          className="shrink-0 whitespace-nowrap text-[10px] px-2 py-0.5 rounded border border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20 transition disabled:opacity-50"
+                        >{isOn ? '■ Stop' : '▶ Start'}</button>
+                        {fleetNodeAction[n.id] && <span className="text-[10px] text-slate-400">{fleetNodeAction[n.id]}</span>}
+                      </div>
                     </div>
                     <div className="mt-3 pt-2 border-t border-slate-700/50 text-[10px] text-slate-600 flex items-center justify-between">
                       {/* v1.4.6: "Peer mode" described our own plumbing rather than
@@ -3541,7 +3567,7 @@ const MysteriumDashboard = () => {
                   <p className="text-slate-400">Status:</p>
                   <div className={`w-2 h-2 rounded-full ${metrics.nodeConnected ? 'bg-emerald-400 animate-pulse' : 'bg-red-400'}`}></div>
                   <p className={metrics.nodeConnected ? 'text-emerald-400' : 'text-red-400'}>
-                    {metrics.nodeConnected ? 'Connected' : 'Offline'}
+                    {metrics.nodeConnected ? 'Connected' : metrics.nodeStatus?.service_state === 'stopped' ? 'Stopped' : 'Offline'}
                   </p>
                 </div>
               </div>
@@ -5794,7 +5820,7 @@ const MysteriumDashboard = () => {
 
                 <div>
                   <h4 className="text-emerald-400 font-semibold mb-1">Node Control &amp; Config</h4>
-                  <p className="text-slate-400"><strong className="text-slate-300">Restart</strong> — tries systemd → service → Docker → docker-compose → TequilAPI stop. <strong className="text-slate-300">Settle</strong> — fetches hermes_id from identity endpoint, calls /transactor/settle/sync. 20% Hermes fee deducted automatically. Hermes rate-limits settlements: if you settle too often in a short window you'll see a "limit reached" notice — your earnings are safe and the node settles automatically once the window clears, so there's no need to keep clicking. <strong className="text-slate-300">⚙ Config</strong> — the auto-settle threshold, supported above 0 and below 20 MYST. Max Unsettled and Max Settle Fee are kept at the node defaults (20 and 0.05) by the toolkit itself. <span className="text-amber-400">Only works when the toolkit runs on the same machine as the node</span> — requires <code className="bg-slate-800 px-1 rounded">myst</code> binary in PATH and passwordless sudo. Node restart required after applying.</p>
+                  <p className="text-slate-400"><strong className="text-slate-300">Restart</strong> — tries systemd → service → Docker → docker-compose → TequilAPI stop. <strong className="text-slate-300">Stop / Start</strong> — systemd → Docker on the node's own machine, so Start works while the node is down; also on each fleet card. Stop asks first and ends every session. A node stopped this way shows <em>Stopped</em>; one that is down by itself stays <em>Offline</em>. Whether the node starts at boot is not changed. <strong className="text-slate-300">Settle</strong> — fetches hermes_id from identity endpoint, calls /transactor/settle/sync. 20% Hermes fee deducted automatically. Hermes rate-limits settlements: if you settle too often in a short window you'll see a "limit reached" notice — your earnings are safe and the node settles automatically once the window clears, so there's no need to keep clicking. <strong className="text-slate-300">⚙ Config</strong> — the auto-settle threshold, supported above 0 and below 20 MYST. Max Unsettled and Max Settle Fee are kept at the node defaults (20 and 0.05) by the toolkit itself. <span className="text-amber-400">Only works when the toolkit runs on the same machine as the node</span> — requires <code className="bg-slate-800 px-1 rounded">myst</code> binary in PATH and passwordless sudo. Node restart required after applying.</p>
                 </div>
 
                 <div>
@@ -8124,6 +8150,22 @@ const StatusCard = ({ nodeStatus, resources, earnings, clients, activeSessions, 
     setTimeout(() => setRestartStatus(null), 30000);
   };
 
+  // v1.4.95: stopped on purpose (systemd unit inactive, container exited) shows as
+  // Stopped; a node that is down by itself stays Offline.
+  const isStopped = !isOnline && nodeStatus?.service_state === 'stopped';
+  const handleStopStart = async () => {
+    const action = isOnline ? 'stop' : 'start';
+    if (!backendUrl) return;
+    if (action === 'stop' && !confirm('Stop the Mysterium node? All active sessions end and it earns nothing until it is started again.')) return;
+    setRestartStatus(action === 'stop' ? 'stopping...' : 'starting...');
+    try {
+      const resp = await fetch(`${backendUrl}/node/${action}`, { method: 'POST', headers: authHeaders || {} });
+      const data = await resp.json();
+      setRestartStatus(data.success ? `✓ ${data.message || (action === 'stop' ? 'Stopped' : 'Started')}` : `✗ ${data.message || data.error}`);
+    } catch (e) { setRestartStatus(`✗ ${e.message}`); }
+    setTimeout(() => setRestartStatus(null), 30000);
+  };
+
   return (
     <>
     {showConfig && <NodeConfigModal backendUrl={backendUrl} authHeaders={authHeaders} onClose={() => setShowConfig(false)} />}
@@ -8140,6 +8182,10 @@ const StatusCard = ({ nodeStatus, resources, earnings, clients, activeSessions, 
             className="px-2 py-1 text-xs font-semibold uppercase tracking-wider bg-amber-500/20 text-amber-300 border border-amber-500/30 rounded hover:bg-amber-500/30 transition disabled:opacity-50">
             {restartStatus || '⟳ Restart'}
           </button>
+          <button onClick={handleStopStart} disabled={!!restartStatus}
+            className="px-2 py-1 text-xs font-semibold uppercase tracking-wider bg-amber-500/20 text-amber-300 border border-amber-500/30 rounded hover:bg-amber-500/30 transition disabled:opacity-50">
+            {isOnline ? '■ Stop' : '▶ Start'}
+          </button>
           {isOnline ? (
             <CheckCircle2 className="w-5 h-5 text-emerald-400" />
           ) : (
@@ -8148,7 +8194,7 @@ const StatusCard = ({ nodeStatus, resources, earnings, clients, activeSessions, 
         </div>
       </div>
       <div className={`text-2xl sm:text-3xl font-bold mb-2 ${isOnline ? 'text-emerald-400' : 'text-red-400'}`}>
-        {isOnline ? 'Online' : 'Offline'}
+        {isOnline ? 'Online' : isStopped ? 'Stopped' : 'Offline'}
       </div>
       {allTemps.length > 0 && (
         <div className="flex flex-wrap gap-x-3 gap-y-1 mb-3">

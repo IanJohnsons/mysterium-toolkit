@@ -199,7 +199,7 @@ sudo docker run --cap-add NET_ADMIN --net host -d \
 
 **Differences with a package install:**
 - System Health subsystems (conntrack, kernel tuning) apply to the host, as always.
-- Node restart in the dashboard restarts the container when the toolkit's user may use Docker (member of the `docker` group); otherwise run `sudo docker restart myst`.
+- Node restart, start and stop in the dashboard act on the container when the toolkit's user may use Docker (member of the `docker` group); otherwise run `sudo docker restart myst`, `sudo docker start myst` or `sudo docker stop myst`.
 - The node update button installs Mysterium's `.deb` package and does not apply to a Docker node. Update with `sudo docker pull mysteriumnetwork/myst:latest`, then remove and recreate the container with the command above; the `myst-data` volume keeps the identity.
 
 ---
@@ -212,7 +212,7 @@ The backend runs as the user the toolkit was installed as: your normal user, or 
 
 | Command | Purpose |
 |---------|---------|
-| `/usr/local/lib/mysterium-toolkit/toolkit-helper` | Health fixes and persistence, firewall and fail2ban changes, node restart, the auto-update timer and starting an update from the dashboard, and the reads that need root (firewall listings, fail2ban status, WireGuard handshakes) |
+| `/usr/local/lib/mysterium-toolkit/toolkit-helper` | Health fixes and persistence, firewall and fail2ban changes, node start, stop and restart, the auto-update timer and starting an update from the dashboard, and the reads that need root (firewall listings, fail2ban status, WireGuard handshakes) |
 | `<install dir>/update.sh` | Unattended updates through the timer; a manual `./update.sh` re-runs itself through it |
 | `<install dir>/bin/node_update.sh` | Installing a node release from the dashboard |
 
@@ -564,7 +564,7 @@ Lightweight terminal UI using curses — no browser needed. Ideal for slow lapto
 
 The Status page shows the same live consumers as the web dashboard, from the node's own live session list, plus the tunnels with their idle/transferring state. When the node does not give that list, it shows the consumers seen in the last 10 minutes, and the title says so.
 
-**Keys:** `Tab`/`1-2` page · `r` refresh · `t` theme · `T` test node · `h` health · `c` config · `w` restart node · `$` settle · `?` help · `q` quit · `+/-` adjust interval
+**Keys:** `Tab`/`1-2` page · `r` refresh · `t` theme · `T` test node · `h` health · `c` config · `w` restart node · `S` twice stop node · `G` start node · `$` settle · `?` help · `q` quit · `+/-` adjust interval
 
 ---
 

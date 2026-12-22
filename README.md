@@ -1,6 +1,6 @@
 # Mysterium Node Toolkit
 
-![Version](https://img.shields.io/badge/version-1.4.94-brightgreen) ![License](https://img.shields.io/badge/license-AGPL--3.0-blue) ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey) ![Python](https://img.shields.io/badge/python-3.8%2B-blue)
+![Version](https://img.shields.io/badge/version-1.4.95-brightgreen) ![License](https://img.shields.io/badge/license-AGPL--3.0-blue) ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey) ![Python](https://img.shields.io/badge/python-3.8%2B-blue)
 
 A monitoring and management dashboard for [Mysterium Network](https://mysterium.network) VPN node operators. It runs on your own machine: no account, no cloud backend, no telemetry. Your session history, earnings and consumer data live in local SQLite files. A handful of public APIs are contacted for prices, node quality and update checks — every one of them is listed under [Privacy](#privacy).
 
@@ -149,7 +149,9 @@ The CPU governor, CPU load balancing (RPS and irqbalance), the auto-RPS watcher 
 
 **Clients, sessions and tunnels.** A client is a consumer identity (0x…) with a live session: the identity that opened the session and pays for it. For a VPN user that is the user; for a business service — B2B VPN, scraping, data transfer — it is the business, and the people or systems behind it are not visible to the node or the toolkit. The node keeps one session per consumer per service, and gives each session of a tunnel service its own tunnel (myst0, myst1…). All traffic figures count from your node's side: ↑ Out is what the node sent to the consumer, ↓ In what it received.
 
-Also included: node control (restart, settle, payment config), an on-chain wallet view via Polygonscan, a data manager with retention settings, fail2ban integration, eleven themes, and a terminal CLI.
+Also included: node control (start, stop, restart, settle, payment config), an on-chain wallet view via Polygonscan, a data manager with retention settings, fail2ban integration, eleven themes, and a terminal CLI.
+
+**Start and Stop** (v1.4.95) sit next to Restart on a node's page, on each fleet card and in the CLI (`S` twice to stop, `G` to start). They go through systemd or Docker on the node's own machine, so Start works while the node is down. Stop asks first: it ends every session. A node stopped this way shows as **Stopped**; a node that is down by itself stays **Offline**. Stop does not change whether the node starts at boot.
 
 ---
 

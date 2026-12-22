@@ -321,6 +321,7 @@ class CLIDashboard:
         self._config_results    = {}     # {key: 'ok'|error_str}
         self._config_applying   = set()  # keys currently being applied
         self.health_message    = None    # one-line status after action
+        self._stop_armed       = 0.0     # time of the first S press (v1.4.95)
         self.health_msg_time   = 0
         self.health_selected   = 0       # highlighted subsystem index
         self.health_scroll     = 0       # content scroll offset in overlay
@@ -456,7 +457,8 @@ class CLIDashboard:
         try:
             headers = self._auth_headers()
             headers['Content-Type'] = 'application/json'
-            timeout = 120 if 'settle' in endpoint else 30
+            # Start waits up to 30 s for the node to answer, stop up to 20 s.
+            timeout = 120 if 'settle' in endpoint else 60 if endpoint in ('/node/start', '/node/stop') else 30
             resp = self.http.post(
                 f'{self.base_url}{endpoint}',
                 json={}, headers=headers, timeout=timeout
@@ -465,7 +467,10 @@ class CLIDashboard:
             if data.get('success'):
                 self.health_message = f'✓ {data.get("message", "Done")}'
             else:
-                self.health_message = f'✗ {data.get("error", f"HTTP {resp.status_code}")[:50]}'
+                if endpoint in ('/node/start', '/node/stop'):
+                    self.health_message = f'✗ {(data.get("message") or data.get("error") or f"HTTP {resp.status_code}")[:70]}'
+                else:
+                    self.health_message = f'✗ {data.get("error", f"HTTP {resp.status_code}")[:50]}'
         except requests.exceptions.Timeout:
             self.health_message = '⏳ Timed out — may still be processing'
         except requests.exceptions.ConnectionError:
@@ -561,6 +566,20 @@ class CLIDashboard:
 
                 elif key == ord('w'):
                     self._node_action(stdscr, '/node/restart', 'POST', 'Restarting node...')
+
+                # v1.4.95: S stops the node (press it twice within five seconds:
+                # a stop ends every session), G starts it again.
+                elif key == ord('S'):
+                    if time.time() - self._stop_armed <= 5:
+                        self._stop_armed = 0.0
+                        self._node_action(stdscr, '/node/stop', 'POST', 'Stopping node...')
+                    else:
+                        self._stop_armed = time.time()
+                        self.health_message = '⚠ Press S again within 5 s to stop the node — all sessions end'
+                        self.health_msg_time = time.time()
+
+                elif key == ord('G'):
+                    self._node_action(stdscr, '/node/start', 'POST', 'Starting node...')
 
                 elif key == ord('$'):
                     self._node_action(stdscr, '/node/settle', 'POST', 'Settling MYST...')
@@ -779,6 +798,8 @@ class CLIDashboard:
         ns         = m.get('nodeStatus', {}) if m else {}
         earn       = m.get('earnings', {}) if m else {}
         status     = ns.get('status', 'unknown')
+        if status != 'online' and ns.get('service_state') == 'stopped':
+            status = 'stopped'   # v1.4.95: stopped on purpose, not down by itself
         s_col      = GREEN if status == 'online' else (YELLOW if status == 'degraded' else RED)
         theme_name = CLI_THEMES[self.theme_key]['name']
         uptime     = format_uptime(ns.get('uptime', ''))
@@ -1146,6 +1167,8 @@ class CLIDashboard:
             ('key',  'c',              'Toggle payment config overlay'),
             ('key',  '?',              'Toggle this help'),
             ('key',  'w',              'Restart Mysterium node'),
+            ('key',  'S  (twice)',     'Stop Mysterium node'),
+            ('key',  'G',              'Start Mysterium node'),
             ('key',  '$',              'Settle MYST on-chain'),
             ('key',  '+  /  -',        'Increase / decrease refresh interval'),
             ('key',  'q  /  ESC',      'Quit CLI'),
@@ -1462,6 +1485,8 @@ class CLIDashboard:
         sess = m.get('sessions', {})
 
         status   = ns.get('status', 'unknown')
+        if status != 'online' and ns.get('service_state') == 'stopped':
+            status = 'stopped'
         s_col    = GREEN if status == 'online' else (YELLOW if status == 'degraded' else RED)
         nat      = ns.get('nat_type', '—')
         pub_ip   = ns.get('public_ip', '—')

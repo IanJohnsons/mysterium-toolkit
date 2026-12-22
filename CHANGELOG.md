@@ -4,6 +4,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 Releases before v1.4.0 are in [CHANGELOG-archive.md](CHANGELOG-archive.md).
 
+## v1.4.95
+
+- feat: **Start and Stop for the node**, next to Restart on a node's page, on each fleet card, and in the CLI (`S` twice to stop, `G` to start). They go through systemd (the toolkit helper) or Docker on the node's own machine, so Start works while the node is down, also from a fleet master. Stop asks first: it ends every session. Neither changes whether the node starts at boot.
+- feat: a node stopped this way shows as **Stopped** on its page, in the header, on its fleet card and in the CLI. A node that is down by itself — a failed unit, systemd's restart loop — stays **Offline**. A fleet node shows Stopped once its own toolkit runs v1.4.95.
+- docs: README, REFERENCE and Help describe Start and Stop.
+
 ## v1.4.94
 
 - fix: on an Intel machine whose only CPU sensor is coretemp, the CPU temperature is now its "Package id 0" and shows next to CPU %. Before, no CPU sensor was found, so the first thermal zone (often the board's acpitz) was taken as the CPU and every thermal zone was listed a second time.
