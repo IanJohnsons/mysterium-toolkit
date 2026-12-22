@@ -6885,6 +6885,11 @@ class MetricsCollector:
                     for sensor_name, entries in temps.items():
                         if sensor_name.lower() in SKIP_SENSORS:
                             continue
+                        # An NVMe drive reports Composite plus Sensor 1, Sensor 2 for the
+                        # same drive; Composite is the drive's own temperature, so the
+                        # numbered sensors only repeat it.
+                        nvme_has_composite = sensor_name.lower().startswith('nvme') and \
+                            any((e.label or '').lower() == 'composite' for e in entries)
                         for entry in entries:
                             label = entry.label or sensor_name
                             lbl_lower = label.lower()
@@ -6893,6 +6898,8 @@ class MetricsCollector:
                             if lbl_lower in SKIP_EXACT:
                                 continue
                             if any(lbl_lower.startswith(p) for p in SKIP_PREFIX):
+                                continue
+                            if nvme_has_composite and lbl_lower.startswith('sensor '):
                                 continue
 
                             # Rename for clarity
@@ -6913,6 +6920,24 @@ class MetricsCollector:
                                (cpu_temp is None and sensor_name in ('coretemp', 'k10temp', 'zenpower', 'cpu_thermal')):
                                 cpu_temp = entry.current
                                 cpu_temp_source = display_label
+
+                    # An Intel machine whose only CPU sensor is coretemp reports it as
+                    # "Package id 0", which is skipped above so it does not sit next to
+                    # another CPU sensor (a Dell's dell_smm CPU, for one). With no other
+                    # CPU sensor it is the CPU temperature; without this the sysfs
+                    # fallback below took the first thermal zone (often acpitz, the
+                    # board) as the CPU and listed every zone again.
+                    if cpu_temp is None:
+                        for entry in temps.get('coretemp', []):
+                            if (entry.label or '').lower() == 'package id 0':
+                                cpu_temp = entry.current
+                                cpu_temp_source = 'CPU'
+                                all_temps.append({
+                                    'label': 'CPU',
+                                    'value': round(entry.current, 1),
+                                    'sensor': 'coretemp',
+                                })
+                                break
             except (AttributeError, OSError):
                 pass
 

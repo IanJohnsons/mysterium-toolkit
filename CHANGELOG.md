@@ -4,6 +4,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 Releases before v1.4.0 are in [CHANGELOG-archive.md](CHANGELOG-archive.md).
 
+## v1.4.94
+
+- fix: on an Intel machine whose only CPU sensor is coretemp, the CPU temperature is now its "Package id 0" and shows next to CPU %. Before, no CPU sensor was found, so the first thermal zone (often the board's acpitz) was taken as the CPU and every thermal zone was listed a second time.
+- fix: an NVMe drive shows once, as Composite; its numbered sensors repeated the same reading. Machines whose sensors were already recognised show the same list as before.
+
 ## v1.4.93
 
 - change: **four System Health subsystems removed, with their code:** CPU load balancing (RPS, irqbalance), the auto-RPS watcher, the CPU governor and BBR. They tuned the machine for packet rates a node does not reach, or, for BBR, only the machine's own TCP connections, not its consumers' traffic. System Health now checks fourteen subsystems. `manage_cpu_governor` in `config/setup.json` no longer does anything.
