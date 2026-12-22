@@ -403,7 +403,8 @@ def score_directory(directory: Path) -> Tuple[int, List[str]]:
                 if target.is_file():
                     try:
                         content = target.read_text(errors='ignore').lower()
-                        if 'flask' in content and 'psutil' in content and 'flask-cors' in content:
+                        # flask-cors left the toolkit's requirements in v1.4.92; cheroot came in v1.4.0.
+                        if 'flask' in content and 'psutil' in content and ('flask-cors' in content or 'cheroot' in content):
                             score += points
                             signals.append(desc)
                     except OSError:

@@ -480,7 +480,14 @@ if [ -x "$_VENV_PY" ]; then
     # A pip self-upgrade needs the network and is optional; its failure alone
     # is not a failed update. The requirements install is what matters.
     _as_user "$_VENV_PY" -m pip install --upgrade pip > "$_PIP_LOG" 2>&1 || true
-    if _as_user "$_VENV_PY" -m pip install -r requirements.txt >> "$_PIP_LOG" 2>&1; then
+    # v1.4.92: the requirements need Python 3.10+. An older venv keeps the
+    # packages it has, and the backend keeps running on them.
+    if ! "$_VENV_PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+        _PIP_FAILED=1
+        rm -f "$_PIP_LOG"
+        echo -e "  ${YELLOW}⚠ Python $("$_VENV_PY" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null) — the packages need 3.10 or newer, so they were NOT updated${NC}"
+        echo -e "  ${DIM}    The backend keeps the packages it already had. Install Python 3.10+, then run setup again.${NC}"
+    elif _as_user "$_VENV_PY" -m pip install -r requirements.txt >> "$_PIP_LOG" 2>&1; then
         rm -f "$_PIP_LOG"
         echo -e "  ${GREEN}✓ Python packages updated${NC}"
     else
@@ -546,7 +553,7 @@ if [ "$SETUP_MODE" = "3" ] || [ "$SETUP_MODE" = "lightweight" ]; then
     echo -e "  ${DIM}No web dashboard on this install (no usable Node.js) — skipping the frontend build${NC}"
 elif command -v npm &>/dev/null && [ -d ".build" ]; then
     echo -e "  Rebuilding frontend..."
-    cp .build/package.json .build/vite.config.js .build/postcss.config.js .build/tailwind.config.js .build/index.html . 2>/dev/null || true
+    cp .build/package.json .build/package-lock.json .build/vite.config.js .build/postcss.config.js .build/tailwind.config.js .build/index.html . 2>/dev/null || true
     rm -rf dist_new/ 2>/dev/null || true   # leftover from versions before v1.4.49
     # Disable set -e for npm — warnings produce non-zero exit but build can still succeed
     set +e
@@ -563,9 +570,19 @@ elif command -v npm &>/dev/null && [ -d ".build" ]; then
             && echo -e "  ${DIM}  ~/.npm handed back to $SUDO_USER (an earlier run as root owned it)${NC}"
     fi
     _NPM_LOG="logs/npm_install.log"
-    _as_user npm install --legacy-peer-deps > "$_NPM_LOG" 2>&1
-    _NPM_RC=$?
-    BUILD_OUT=$(_as_user npm run build 2>&1)
+    # v1.4.92: npm ci installs exactly the versions in package-lock.json. The
+    # build tool needs Node.js 20.19+ or 22.12+; an older one keeps the last build.
+    _NODE_V=$(node --version 2>/dev/null | sed -n 's/^v\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')
+    read -r _NMAJ _NMIN <<< "$_NODE_V"
+    if [ -n "$_NMAJ" ] && { [ "$_NMAJ" -ge 23 ] || { [ "$_NMAJ" -eq 22 ] && [ "$_NMIN" -ge 12 ]; } \
+         || { [ "$_NMAJ" -eq 20 ] && [ "$_NMIN" -ge 19 ]; }; }; then
+        _as_user npm ci --no-audit --no-fund > "$_NPM_LOG" 2>&1
+        _NPM_RC=$?
+        BUILD_OUT=$(_as_user npm run build 2>&1)
+    else
+        _NPM_RC=0
+        BUILD_OUT="Node.js $(node --version 2>/dev/null) is too old for the dashboard build — it needs 20.19+ or 22.12+. Run setup again, or install Node.js 22 or newer."
+    fi
     set -e
     if [ "$_NPM_RC" -ne 0 ] && ! echo "$BUILD_OUT" | grep -q "built in"; then
         echo -e "  ${YELLOW}⚠ npm install failed (exit $_NPM_RC) — the build below could not use fresh packages${NC}"

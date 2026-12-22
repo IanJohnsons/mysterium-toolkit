@@ -1,6 +1,6 @@
 # Mysterium Node Toolkit
 
-![Version](https://img.shields.io/badge/version-1.4.91-brightgreen) ![License](https://img.shields.io/badge/license-AGPL--3.0-blue) ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey) ![Python](https://img.shields.io/badge/python-3.8%2B-blue)
+![Version](https://img.shields.io/badge/version-1.4.92-brightgreen) ![License](https://img.shields.io/badge/license-AGPL--3.0-blue) ![Platform](https://img.shields.io/badge/platform-Linux-lightgrey) ![Python](https://img.shields.io/badge/python-3.8%2B-blue)
 
 A monitoring and management dashboard for [Mysterium Network](https://mysterium.network) VPN node operators. It runs on your own machine: no account, no cloud backend, no telemetry. Your session history, earnings and consumer data live in local SQLite files. A handful of public APIs are contacted for prices, node quality and update checks — every one of them is listed under [Privacy](#privacy).
 
@@ -27,14 +27,14 @@ One rule: **install the toolkit on every machine that runs a node, and add the o
 
 - Linux with systemd — Debian, Ubuntu, Raspberry Pi OS and Parrot are tested; Fedora and Arch install the node with Docker
 - x86_64, arm64 or armv7 — a Raspberry Pi 3, 4 or 5 is fine
-- Python 3.8 or newer
-- Node.js 18 or newer with npm, for the web dashboard — setup installs both when they are missing
+- Python 3.10 or newer
+- Node.js 20.19+ or 22.12+ with npm, for the web dashboard — setup installs both when they are missing (Node.js 24 LTS, or 22 on armv7)
 - `sudo` access
 - Disk space grows with your history — the install itself is small, the databases are what accumulate
 
 On a Raspberry Pi the installer reads `/proc/device-tree/model`, recognises the board and turns on **Pi mode**: the log level drops to WARNING to spare the SD card, and the web server runs a smaller thread pool. You can change it later in the dashboard, on the Pi Mode card.
 
-Where no Node.js 18 exists (Pi Zero and Pi 1, armv6), setup installs everything except the web dashboard. The toolkit still collects all data, has the terminal dashboard (`python3 cli/dashboard.py`), and shows up in full on a fleet master.
+Where no Node.js build exists (Pi Zero and Pi 1, armv6), setup installs everything except the web dashboard. The toolkit still collects all data, has the terminal dashboard (`python3 cli/dashboard.py`), and shows up in full on a fleet master.
 
 ---
 
@@ -250,7 +250,6 @@ Version history is in [CHANGELOG.md](CHANGELOG.md).
 | Project | Author | License |
 |---|---|---|
 | [Flask](https://flask.palletsprojects.com) | Pallets Projects | BSD-3 |
-| [flask-cors](https://github.com/corydolphin/flask-cors) | Cory Dolphin | MIT |
 | [cheroot](https://cheroot.cherrypy.dev) | CherryPy team | BSD-3 |
 | [psutil](https://github.com/giampaolo/psutil) | Giampaolo Rodolà | BSD-3 |
 | [requests](https://requests.readthedocs.io) | Kenneth Reitz | Apache-2 |

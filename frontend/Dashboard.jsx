@@ -5900,7 +5900,7 @@ const MysteriumDashboard = () => {
 
                 <div>
                   <h4 className="text-slate-400 font-semibold mb-1">Compatibility</h4>
-                  <p className="text-slate-400">Python 3.8+. CLI needs: python3, psutil, requests. Web needs: Node.js 18+ + npm (auto-installed). Optional: vnstat, ethtool, ufw, docker. Works on: Debian, Ubuntu, Parrot, Fedora, Arch, Alpine. Environments: bare metal, Docker, LXC, Proxmox.</p>
+                  <p className="text-slate-400">Python 3.10+. CLI needs: python3, psutil, requests. Web needs: Node.js 20.19+ or 22.12+ with npm (auto-installed). Optional: vnstat, ethtool, ufw, docker. Works on: Debian, Ubuntu, Parrot, Fedora, Arch, Alpine. Environments: bare metal, Docker, LXC, Proxmox.</p>
                 </div>
 
               </div>

@@ -466,12 +466,12 @@ if [ -z "$PYTHON_CMD" ]; then
 fi
 
 if [ -z "$PYTHON_CMD" ]; then
-    echo -e "${RED}✗ Python 3 not found. Install python3 (3.8+) first.${NC}"
+    echo -e "${RED}✗ Python 3 not found. Install python3 (3.10+) first.${NC}"
     echo "  Debian/Ubuntu: sudo apt install python3 python3-pip python3-venv"
     echo "  Fedora/RHEL:   sudo dnf install python3 python3-pip"
     echo "  Arch:          sudo pacman -S python python-pip"
     echo "  Alpine:        apk add python3 py3-pip"
-    echo "  pyenv:         curl https://pyenv.run | bash  (then: pyenv install 3.9.18)"
+    echo "  pyenv:         curl https://pyenv.run | bash  (then: pyenv install 3.12)"
     exit 1
 fi
 
@@ -479,10 +479,10 @@ PY_VER=$($PYTHON_CMD -c 'import sys; print(f"{sys.version_info.major}.{sys.versi
 PY_MAJOR=$($PYTHON_CMD -c 'import sys; print(sys.version_info.major)' 2>/dev/null || echo 0)
 PY_MINOR=$($PYTHON_CMD -c 'import sys; print(sys.version_info.minor)' 2>/dev/null || echo 0)
 
-if [ "$PY_MAJOR" -lt 3 ] || ([ "$PY_MAJOR" -eq 3 ] && [ "$PY_MINOR" -lt 8 ]); then
-    echo -e "${RED}✗ Python $PY_VER found but 3.8+ required.${NC}"
+if [ "$PY_MAJOR" -lt 3 ] || ([ "$PY_MAJOR" -eq 3 ] && [ "$PY_MINOR" -lt 10 ]); then
+    echo -e "${RED}✗ Python $PY_VER found but 3.10+ required.${NC}"
     echo "  Upgrade: sudo apt install python3"
-    echo "  Or use pyenv: curl https://pyenv.run | bash  (then: pyenv install 3.9.18 && pyenv global 3.9.18)"
+    echo "  Or use pyenv: curl https://pyenv.run | bash  (then: pyenv install 3.12 && pyenv global 3.12)"
     echo "  Then re-run: sudo env PATH="\$PATH" bash bin/setup.sh"
     exit 1
 fi
@@ -908,33 +908,43 @@ echo -e "${GREEN}✓ Python: $PYTHON_VERSION${NC}"
 
 # ── Node.js install / upgrade ─────────────────────────────────────────────
 _install_nodejs_binary() {
-    # Downloads Node.js 18 LTS binary directly from nodejs.org
-    # Used as fallback when apt fails (EOL distros like Debian Buster)
-    local _arch_node=""
+    # Downloads a Node.js LTS binary from nodejs.org when the distribution has no
+    # usable one (v1.4.92: Node.js 24, or 22 on 32-bit ARM, which has no 24 build).
+    # The archive is checked against the SHA256 published by nodejs.org first.
+    local _arch_node="" _ver="24.24.0"
     case "$_ARCH" in
         x86_64|amd64)  _arch_node="x64" ;;
         aarch64|arm64) _arch_node="arm64" ;;
-        armv7l|armhf)  _arch_node="armv7l" ;;
-        armv6l)        echo -e "  ${YELLOW}⚠ ARMv6 — Node.js 18 not available for Pi Zero/Pi 1. Skipping.${NC}"; return 1 ;;
+        armv7l|armhf)  _arch_node="armv7l"; _ver="22.24.0" ;;
+        armv6l)        echo -e "  ${YELLOW}⚠ ARMv6 — no Node.js build for Pi Zero/Pi 1. Skipping.${NC}"; return 1 ;;
         *)             _arch_node="x64" ;;
     esac
-    echo -e "  ${YELLOW}Downloading Node.js 18 LTS (${_arch_node}) from nodejs.org...${NC}"
-    local _node_url="https://nodejs.org/dist/v18.20.4/node-v18.20.4-linux-${_arch_node}.tar.xz"
-    local _node_tar="$TOOLKIT_DIR/logs/node18.tar.xz"
+    local _file="node-v${_ver}-linux-${_arch_node}.tar.xz"
+    local _base="https://nodejs.org/dist/v${_ver}"
+    local _node_tar="$TOOLKIT_DIR/logs/$_file"
+    echo -e "  ${YELLOW}Downloading Node.js ${_ver} LTS (${_arch_node}) from nodejs.org...${NC}"
     mkdir -p "$TOOLKIT_DIR/logs"
-    if curl -fsSL "$_node_url" -o "$_node_tar"; then
-        _sudo tar -xJf "$_node_tar" -C /usr/local --strip-components=1 --no-same-owner
+    local _sum
+    _sum=$(curl -fsSL "$_base/SHASUMS256.txt" 2>/dev/null | awk -v f="$_file" '$2 == f {print $1}')
+    if [ -z "$_sum" ] || ! curl -fsSL "$_base/$_file" -o "$_node_tar"; then
+        echo -e "  ${RED}✗ Failed to download Node.js ${_ver}${NC}"
         rm -f "$_node_tar"
-        # Fix npm symlink if needed
-        if ! npm --version >/dev/null 2>&1; then
-            _sudo ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm 2>/dev/null || true
-        fi
-        echo -e "  ${GREEN}✓ Node.js 18 installed from nodejs.org${NC}"
-        return 0
-    else
-        echo -e "  ${RED}✗ Failed to download Node.js 18${NC}"
         return 1
     fi
+    if ! echo "$_sum  $_node_tar" | sha256sum -c --status 2>/dev/null; then
+        echo -e "  ${RED}✗ Node.js ${_ver}: checksum does not match nodejs.org — not installed${NC}"
+        rm -f "$_node_tar"
+        return 1
+    fi
+    _sudo tar -xJf "$_node_tar" -C /usr/local --strip-components=1 --no-same-owner
+    rm -f "$_node_tar"
+    # Fix npm symlink if needed
+    if ! npm --version >/dev/null 2>&1; then
+        _sudo ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm 2>/dev/null || true
+    fi
+    hash -r 2>/dev/null || true
+    echo -e "  ${GREEN}✓ Node.js ${_ver} installed from nodejs.org${NC}"
+    return 0
 }
 
 _fix_npm_if_broken() {
@@ -956,11 +966,18 @@ _fix_npm_if_broken() {
 
 # v1.4.87: Node.js and npm are checked separately (T8) — a machine with Node.js
 # but without npm stopped at the frontend build, after everything else had been
-# installed. A machine where no usable Node.js 18+ can be had (ARMv6, a Pi Zero)
+# installed. A machine where no usable Node.js can be had (ARMv6, a Pi Zero)
 # continues without the web dashboard instead of failing (S7); everything else,
 # the firewall and the node checks included, still runs (S8).
 _node_major() { node --version 2>/dev/null | sed -n 's/^v\([0-9][0-9]*\).*/\1/p'; }
-_node_ok() { local m; m=$(_node_major); [ -n "$m" ] && [ "$m" -ge 18 ] 2>/dev/null; }
+# v1.4.92: what the dashboard's build tool (Vite) needs: 20.19+ or 22.12+.
+_node_ok() {
+    local v maj min
+    v=$(node --version 2>/dev/null | sed -n 's/^v\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')
+    read -r maj min <<< "$v"
+    [ -n "$maj" ] || return 1
+    [ "$maj" -ge 23 ] || { [ "$maj" -eq 22 ] && [ "$min" -ge 12 ]; } || { [ "$maj" -eq 20 ] && [ "$min" -ge 19 ]; }
+}
 
 if ! command -v node &> /dev/null; then
     echo -e "${YELLOW}Installing Node.js...${NC}"
@@ -973,7 +990,7 @@ if ! command -v node &> /dev/null; then
     esac
 fi
 if command -v node &> /dev/null && ! _node_ok && [ "$_ARCH" != "armv6l" ]; then
-    echo -e "${YELLOW}⚠ Node.js $(node --version 2>/dev/null) is too old — the dashboard build needs v18 or newer.${NC}"
+    echo -e "${YELLOW}⚠ Node.js $(node --version 2>/dev/null) is too old — the dashboard build needs 20.19+ or 22.12+.${NC}"
     _install_nodejs_binary || true
 elif ! command -v node &> /dev/null && [ "$_ARCH" != "armv6l" ]; then
     _install_nodejs_binary || true
@@ -994,13 +1011,13 @@ if _node_ok && command -v npm &> /dev/null; then
     NODE_VERSION=$(node --version 2>&1)
     echo -e "${GREEN}✓ Node.js: $NODE_VERSION, npm $(npm --version 2>/dev/null)${NC}"
 elif [ "$SETUP_MODE" = "2" ]; then
-    echo -e "${RED}✗ No usable Node.js 18+ with npm on this machine.${NC}"
+    echo -e "${RED}✗ No usable Node.js (20.19+ or 22.12+) with npm on this machine.${NC}"
     echo -e "  ${DIM}A toolkit that only watches other nodes needs the web dashboard,${NC}"
-    echo -e "  ${DIM}which is built with Node.js. Install Node.js 18 or newer and npm, then run setup again.${NC}"
+    echo -e "  ${DIM}which is built with Node.js. Install Node.js 22 or newer and npm, then run setup again.${NC}"
     exit 1
 else
     SETUP_MODE=3
-    echo -e "${YELLOW}⚠ No usable Node.js 18+ with npm here — continuing without the web dashboard.${NC}"
+    echo -e "${YELLOW}⚠ No usable Node.js (20.19+ or 22.12+) with npm here — continuing without the web dashboard.${NC}"
     echo -e "  ${DIM}The toolkit still collects everything, serves the terminal dashboard (./start.sh)${NC}"
     echo -e "  ${DIM}and can be added to a fleet master, which shows it in its own web dashboard.${NC}"
 fi
@@ -1066,7 +1083,7 @@ else
 
 # Copy build config files from .build/ to root (needed by npm/vite)
 if [ -d ".build" ]; then
-    cp .build/package.json .build/vite.config.js .build/postcss.config.js .build/tailwind.config.js . 2>/dev/null || true
+    cp .build/package.json .build/package-lock.json .build/vite.config.js .build/postcss.config.js .build/tailwind.config.js . 2>/dev/null || true
     # Use the correct index.html that points to frontend/main.jsx
     cat > index.html << 'HTMLEOF'
 <!DOCTYPE html>
@@ -1083,8 +1100,9 @@ echo -e "  Installing npm packages..."
 _NPM_LOG="$TOOLKIT_DIR/logs/npm_install.log"
 mkdir -p "$TOOLKIT_DIR/logs"
 [ "$(id -u)" = "0" ] && [ "$_REAL_USER" != "root" ] \
-    && chown "$_REAL_USER:" package.json vite.config.js postcss.config.js tailwind.config.js index.html "$TOOLKIT_DIR/logs" 2>/dev/null
-if ! _as_user npm install --legacy-peer-deps > "$_NPM_LOG" 2>&1; then
+    && chown "$_REAL_USER:" package.json package-lock.json vite.config.js postcss.config.js tailwind.config.js index.html "$TOOLKIT_DIR/logs" 2>/dev/null
+# v1.4.92: npm ci installs exactly the versions in package-lock.json.
+if ! _as_user npm ci --no-audit --no-fund > "$_NPM_LOG" 2>&1; then
     echo -e "  ${RED}✗ npm install failed. Build log:${NC}"
     tail -20 "$_NPM_LOG"
     exit 1
@@ -1116,7 +1134,7 @@ else
     echo
     echo -e "  ${RED}Setup cannot continue without a working frontend build.${NC}"
     echo -e "  ${YELLOW}Common causes:${NC}"
-    echo -e "  ${DIM}  • Node.js version too old (need 18+): node --version${NC}"
+    echo -e "  ${DIM}  • Node.js version too old (need 20.19+ or 22.12+): node --version${NC}"
     echo -e "  ${DIM}  • Missing system dependency: check errors above${NC}"
     echo -e "  ${DIM}  • Syntax error in Dashboard.jsx: check the build output${NC}"
     echo

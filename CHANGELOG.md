@@ -4,6 +4,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 Releases before v1.4.0 are in [CHANGELOG-archive.md](CHANGELOG-archive.md).
 
+## v1.4.92
+
+- security: Python packages updated to their current releases — Flask 3.1.3, requests 2.34.2, psutil 7.2.2, python-dotenv 1.2.4, cheroot 11.1.2. Python 3.10 or newer is now required; an install on an older Python keeps the packages it has, and `update.sh` says why they were not updated.
+- security: flask-cors removed. The dashboard is served by the toolkit itself, so no other website needs to, or now can, read its answers.
+- security: every answer carries `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy` and a `Content-Security-Policy` that allows only the toolkit's own address.
+- security: the API key is compared in constant time.
+- security: the web dashboard is built with `npm ci` from the lockfile, so every install builds with the same package versions. Vite 8 replaces Vite 5; the build needs Node.js 20.19+ or 22.12+. Where Node.js is missing or too old, setup installs Node.js 24 LTS (22 on armv7) from nodejs.org after checking its SHA256. `update.sh` keeps the previous build on an older Node.js and says so.
+- fix: `bin/start.sh` no longer carries an unused function that started the Vite development server on all interfaces.
+- fix: a backend-only install no longer calls itself "Type 3".
+- docs: README, REFERENCE and Help follow.
+
 ## v1.4.91
 
 - fix: **earnings count on days the node's total stands still.** The node's lifetime total can stand still for days while its sessions are paid. When it has not risen for 24 hours or longer, today, daily, weekly, monthly and the earnings chart now count what those sessions earned, on the web and in the terminal dashboard, past days included. Nothing is counted twice; lifetime and unsettled stay what the node reports.

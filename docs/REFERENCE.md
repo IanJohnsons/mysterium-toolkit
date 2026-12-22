@@ -38,7 +38,7 @@ There are no install types (v1.4.87). Setup looks at the node first and goes on 
 
 **Choice 2** installs the toolkit without the node steps — no UDP range in the firewall, no system settings for a node. `local_node: false` in `config/setup.json` makes the dashboard open in the fleet view, empty until you add nodes with ⊕ Add Node, and it stays there when the last node is removed.
 
-**No usable Node.js 18 or npm** (ARMv6: Pi Zero, Pi 1) — setup installs everything except the web dashboard and says so. The toolkit collects everything, has the terminal dashboard, and a fleet master shows it in full.
+**No usable Node.js (20.19+ or 22.12+) or npm** (ARMv6: Pi Zero, Pi 1) — setup installs everything except the web dashboard and says so. The toolkit collects everything, has the terminal dashboard, and a fleet master shows it in full.
 
 ### What setup does, in order
 
@@ -393,6 +393,13 @@ After installing fail2ban, configure it via the **🛡 Security** tab in the das
 
 The **Security** tab (scroll down in the dashboard, or click the 🛡 Security link) covers three areas: fail2ban brute force protection, Tailscale VPN access, and UFW firewall rules.
 
+### What the dashboard sends and accepts (v1.4.92)
+
+- **Same origin only.** The dashboard is served by the toolkit itself, so the browser talks to one address. No CORS headers are sent: another website cannot read the toolkit's answers.
+- **Headers on every answer:** `X-Frame-Options: DENY` and `frame-ancestors 'none'` (no other site can show the dashboard in a frame), `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and a `Content-Security-Policy` that allows scripts, data and connections from the toolkit's own address only.
+- **API key** compared in constant time, so the response time says nothing about how much of a guessed key was right.
+- **Packages:** `requirements.txt` pins every Python package; the web dashboard is built with `npm ci` from `.build/package-lock.json`, so every install builds with exactly the same versions. An install on Python older than 3.10 keeps the packages it has; `update.sh` says so.
+
 ### Login lockout
 
 The dashboard locks out an address after 5 wrong logins within 15 minutes, for 15 minutes (v1.4.65). It answers `429` with the time left and does not check passwords from that address meanwhile; a correct login resets the count. Opening the dashboard before logging in does not count. This works on every install, with or without fail2ban, and is kept in memory, so a toolkit restart clears it. Change it in `config/setup.json`:
@@ -484,14 +491,14 @@ Once saved via the dashboard, the daily prune deletes rows older than your chose
 
 | | Details |
 |-|---------|
-| Python | 3.8 or newer |
-| Node.js | 18 or newer with npm, for the web dashboard (setup installs both) |
+| Python | 3.10 or newer |
+| Node.js | 20.19+ or 22.12+ with npm, for the web dashboard. Where none is installed, setup installs Node.js 24 LTS from nodejs.org (22 on armv7), after checking its SHA256 |
 | Architectures | x86_64 · amd64 · aarch64 / arm64 · armv7l / armhf |
 | Distros | Debian · Ubuntu · Raspberry Pi OS · Parrot OS (tested); Fedora · Arch Linux (node through Docker). Without systemd (Alpine) there is no service or auto-update: start with `./start.sh` |
 | Environments | Bare metal · LXC · Proxmox · KVM VPS · Raspberry Pi. The node may run in Docker; the toolkit itself runs on the host and has no Docker image |
 | Firewall | firewalld · ufw · nftables · iptables-nft · iptables-legacy |
 
-**armv6 (Pi Zero, Pi 1)** has no Node.js 18 build, so there is no web dashboard on those
+**armv6 (Pi Zero, Pi 1)** has no Node.js build, so there is no web dashboard on those
 boards. Setup says so and installs everything else; a fleet master shows the node in full.
 
 **`provider_tunnel_ip` (node 1.39.0)** appears in the node's connection contract

@@ -33,7 +33,6 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from flask import Flask, jsonify, request
-from flask_cors import CORS
 from dotenv import load_dotenv
 
 # System health module
@@ -1355,7 +1354,24 @@ else:
     app = Flask(__name__)
     logger.info("Dev mode: frontend served by Vite dev server (run npm start)")
 
-CORS(app)
+# v1.4.92: no CORS. The dashboard is served by this backend, so its requests are
+# same-origin; the Vite dev server reaches it through its own proxy. The
+# blanket CORS setup that stood here let any website read the answers, and flask-cors sent a header opening private
+# networks to outside pages.
+
+
+@app.after_request
+def _security_headers(resp):
+    """v1.4.92: keep the dashboard out of other sites' frames and scripts."""
+    h = resp.headers
+    h.setdefault('X-Frame-Options', 'DENY')
+    h.setdefault('X-Content-Type-Options', 'nosniff')
+    h.setdefault('Referrer-Policy', 'no-referrer')
+    h.setdefault('Content-Security-Policy',
+                 "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                 "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; "
+                 "object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'")
+    return resp
 
 
 # ── gzip for JSON answers — v1.4.65 ───────────────────────────────────────────
@@ -1988,7 +2004,8 @@ def _auth_decorator(f, lan_ok):
         # Bearer token (API Key)
         if auth.startswith('Bearer '):
             token = auth.split(' ', 1)[1]
-            if API_KEY and token == API_KEY:
+            # v1.4.92: constant-time, so response timing reveals nothing about the key.
+            if API_KEY and hmac.compare_digest(token.encode(), API_KEY.encode()):
                 _auth_record_success(ip)
                 return f(*args, **kwargs)
             return _auth_wrong('invalid API key', 'Invalid API key')
@@ -16385,7 +16402,7 @@ if __name__ == '__main__':
     # ── SPA catch-all: serve index.html for all non-API routes ──────────────
     # This makes React Router work correctly in production.
     # Only active when dist/ is built — in dev mode Vite handles routing.
-    # Type 3 (lightweight backend) — no frontend, do not serve HTML
+    # Backend-only install (lightweight) — no frontend, do not serve HTML
     _setup_mode = setup_config.get('setup_mode', 'full')
     if _setup_mode == 'lightweight':
         @app.route('/', defaults={'path': ''})
@@ -16396,7 +16413,7 @@ if __name__ == '__main__':
             if path and not path.startswith('api'):
                 return jsonify({
                     'mode': 'lightweight',
-                    'message': 'This is a lightweight backend (Type 3). No dashboard UI available. Data is served via /peer/data to a fleet master.',
+                    'message': 'This is a backend-only install. No dashboard UI here. Data is served via /peer/data to a fleet master.',
                     'peer_data': '/peer/data',
                     'health': '/health',
                 }), 200

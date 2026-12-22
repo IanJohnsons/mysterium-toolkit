@@ -235,50 +235,6 @@ start_backend() {
     fi
 }
 
-start_frontend() {
-    if is_frontend_running; then
-        echo -e "  ${YELLOW}⚠ Frontend already running (PID $(cat "$FRONTEND_PID_FILE"))${NC}"
-        return 0
-    fi
-
-    # Auto-install node_modules if vite is missing (e.g. after unzip without running setup)
-    if [ ! -f "$TOOLKIT_DIR/node_modules/.bin/vite" ]; then
-        # Ensure logs dir exists before any redirect
-        mkdir -p "$TOOLKIT_DIR/logs"
-        # Check npm is available
-        if ! command -v npm &>/dev/null; then
-            echo -e "  ${RED}✗ npm not found. Install Node.js + npm first:${NC}"
-            echo -e "  ${DIM}  sudo apt install nodejs npm${NC}"
-            return 1
-        fi
-        echo -e "  ${YELLOW}⚠ node_modules missing — running npm install (this takes ~30s)...${NC}"
-        cd "$TOOLKIT_DIR"
-        npm install --legacy-peer-deps 2>&1 | tee -a "$FRONTEND_LOG"
-        if [ ! -f "$TOOLKIT_DIR/node_modules/.bin/vite" ]; then
-            echo -e "  ${RED}✗ npm install finished but vite still missing. Check log above.${NC}"
-            return 1
-        fi
-        echo -e "  ${GREEN}✓ npm install complete${NC}"
-    fi
-    cd "$TOOLKIT_DIR"
-
-    echo -n "  Starting frontend..."
-    nohup npm start > "$FRONTEND_LOG" 2>&1 &
-    local pid=$!
-    echo "$pid" > "$FRONTEND_PID_FILE"
-
-    # Wait for vite to start
-    sleep 4
-    if kill -0 "$pid" 2>/dev/null; then
-        echo -e " ${GREEN}✓ Running on http://localhost:3000 (Vite dev — PID $pid)${NC}"
-        return 0
-    else
-        echo -e " ${RED}✗ Failed to start. Check: tail -f $FRONTEND_LOG${NC}"
-        rm -f "$FRONTEND_PID_FILE"
-        return 1
-    fi
-}
-
 stop_backend() {
     if is_backend_running; then
         local pid=$(cat "$BACKEND_PID_FILE")
